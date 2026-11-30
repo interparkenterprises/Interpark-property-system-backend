@@ -404,9 +404,11 @@ export const generateInvoice = async (req, res) => {
 
     const requestedBillingDate = billingStartDate
       ? toValidDate(billingStartDate)
-      : paymentReport?.paymentPeriod
-        ? toValidDate(paymentReport.paymentPeriod, new Date())
-        : new Date();
+      : dueDate                                  // ← NEW: dueDate is the billing anchor
+        ? toValidDate(dueDate)
+        : paymentReport?.paymentPeriod
+          ? toValidDate(paymentReport.paymentPeriod, new Date())
+          : new Date();
 
     //  Anchor the billing date to the tenant's quarterly/annual cycle,
     // so an invoice generated mid-cycle still points at the correct period.

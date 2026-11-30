@@ -260,7 +260,7 @@ function formatPaymentPeriodLabel(periodStart, periodEnd, paymentPolicy) {
 }
 
 // Helper: Compute expected charges for the tenant's billing policy
-async function computeExpectedChargesForPolicy(tenantId, periodStart = null, paymentPolicy = 'MONTHLY') {
+export async function computeExpectedChargesForPolicy(tenantId, periodStart = null, paymentPolicy = 'MONTHLY') {
   const start = periodStart ? new Date(periodStart) : new Date();
   const normalizedStart = new Date(start.getFullYear(), start.getMonth(), 1);
   const periodMonths = getPolicyMonths(paymentPolicy);
@@ -4319,20 +4319,30 @@ export const updatePaymentReportWithIncome = async (req, res) => {
           where: { id: income.id },
           data: {
             amount: parsedAmountPaid,
-            updatedAt: new Date()
+            //updatedAt: new Date()
           }
         });
       }
 
-      // ─────────────────────────────────────────────
+        // ─────────────────────────────────────────────
       // 5. SIBLING RECONCILIATION (HYBRID MODEL)
       // ─────────────────────────────────────────────
-      const periodLabelCandidates = new Set();
-      if (expected.paymentPeriodLabel) periodLabelCandidates.add(expected.paymentPeriodLabel);
+      const periodStringCandidates = new Set(); // For Invoice.paymentPeriod (String)
+      const periodDateCandidates = new Set();   // For PaymentReport.paymentPeriod (DateTime)
+
+      if (expected.paymentPeriodLabel) {
+        periodStringCandidates.add(expected.paymentPeriodLabel);
+        const parsedDate = parsePaymentPeriodToDate(expected.paymentPeriodLabel);
+        if (parsedDate) {
+          periodDateCandidates.add(parsedDate.toISOString());
+        }
+      }
+
       if (updatedReport.paymentPeriod) {
-        const p = parsePaymentPeriodToDate(updatedReport.paymentPeriod);
-        if (p) {
-          periodLabelCandidates.add(
+        const p = new Date(updatedReport.paymentPeriod);
+        if (!isNaN(p.getTime())) {
+          periodDateCandidates.add(p.toISOString());
+          periodStringCandidates.add(
             p.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
           );
         }
@@ -4344,8 +4354,8 @@ export const updatePaymentReportWithIncome = async (req, res) => {
           status: { notIn: ['PREPAID', 'CREDIT'] },
           OR: [
             { id: updatedReport.id },
-            ...(periodLabelCandidates.size > 0
-              ? [{ paymentPeriod: { in: Array.from(periodLabelCandidates) } }]
+            ...(periodDateCandidates.size > 0
+              ? [{ paymentPeriod: { in: Array.from(periodDateCandidates) } }]
               : [])
           ]
         },
@@ -4367,8 +4377,8 @@ export const updatePaymentReportWithIncome = async (req, res) => {
         where: {
           tenantId: existingReport.tenantId,
           OR: [
-            ...(periodLabelCandidates.size > 0
-              ? [{ paymentPeriod: { in: Array.from(periodLabelCandidates) } }]
+            ...(periodStringCandidates.size > 0
+              ? [{ paymentPeriod: { in: Array.from(periodStringCandidates) } }]
               : []),
             { paymentReportId: updatedReport.id }
           ]
@@ -4407,9 +4417,8 @@ export const updatePaymentReportWithIncome = async (req, res) => {
         } else {
           const candidates = new Set();
           if (sibling.paymentPeriod) {
-            candidates.add(sibling.paymentPeriod);
-            const p = parsePaymentPeriodToDate(sibling.paymentPeriod);
-            if (p) {
+            const p = new Date(sibling.paymentPeriod);
+            if (!isNaN(p.getTime())) {
               candidates.add(
                 p.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
               );
@@ -4466,6 +4475,9 @@ export const updatePaymentReportWithIncome = async (req, res) => {
       }
 
       return { updatedReport, updatedIncome };
+    }, {
+      maxWait: 20000, // Wait up to 20 seconds to acquire the transaction lock
+      timeout: 60000  // Allow the transaction to run for up to 60 seconds
     });
 
     // ─────────────────────────────────────────────
