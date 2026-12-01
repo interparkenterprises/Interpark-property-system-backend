@@ -854,7 +854,7 @@ export const invitePortalUser = async (req, res) => {
       invitedBy: inviter?.name,
     });
 
-    const includeDevToken = process.env.NODE_ENV !== 'production';
+    //const includeDevToken = process.env.NODE_ENV !== 'production';
 
     res.status(201).json({
       success: true,
@@ -864,10 +864,10 @@ export const invitePortalUser = async (req, res) => {
       user: newUser,
       emailSent: emailResult.success,
       invitation: {
-        link: inviteLink,
+        //link: inviteLink,
         expiresAt,
         // Never expose the raw token in production once email is live.
-        ...(includeDevToken ? { token: rawToken } : {}),
+        //...(includeDevToken ? { token: rawToken } : {}),
       },
     });
   } catch (error) {
@@ -1049,7 +1049,7 @@ export const resendInvitation = async (req, res) => {
       invitedBy: inviter?.name,
     });
 
-    const includeDevToken = process.env.NODE_ENV !== 'production';
+    //const includeDevToken = process.env.NODE_ENV !== 'production';
     res.json({
       success: true,
       message: emailResult.success
@@ -1057,9 +1057,9 @@ export const resendInvitation = async (req, res) => {
         : 'Invitation regenerated, but the email could not be sent.',
       emailSent: emailResult.success,
       invitation: {
-        link: inviteLink,
+       // link: inviteLink,
         expiresAt,
-        ...(includeDevToken ? { token: rawToken } : {}),
+       // ...(includeDevToken ? { token: rawToken } : {}),
       },
     });
   } catch (error) {
