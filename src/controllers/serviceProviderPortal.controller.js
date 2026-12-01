@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createReadStream } from 'fs';
 import path from 'path';
 import prisma from '../lib/prisma.js';
 import { uploadDocument, deleteDocument } from '../utils/uploadHelper.js';
@@ -40,20 +41,46 @@ const resolveUploadPath = (fileUrl) => {
   return path.resolve(uploadDir, relativePath);
 };
 
+// Valid enum values from the upgraded schema.
+const ASSIGNMENT_STATUSES = ['ACTIVE', 'SUSPENDED', 'ENDED', 'CANCELLED'];
+
 // ======================================================
 // PROFILE
 // ======================================================
 
-// @desc    Get own service provider profile + property count
+// @desc    Get own service provider profile + dashboard stats
 // @route   GET /api/portal/provider/profile
 // @access  Private (SERVICE_PROVIDER)
+//
+// Upgraded: exposes the new schema fields (notes, serviceRegion,
+// isActive, category) and adds an activeAssignments stat. We re-fetch
+// the provider with the new relations instead of relying only on
+// req.serviceProviderProfile (which selects the legacy field set).
 export const getProfile = async (req, res) => {
   try {
-    const provider = req.serviceProviderProfile;
+    const providerId = req.serviceProviderProfileId;
 
-    // Safe subset — everything else (propertyId legacy FK, propertyLinks,
-    // createdAt/updatedAt full objects) is derived metadata, not needed
-    // for a portal view.
+    const [provider, attachmentCount, activeAssignmentCount] = await Promise.all([
+      prisma.serviceProvider.findUnique({
+        where: { id: providerId },
+        include: {
+          category: {
+            select: { id: true, name: true, code: true, color: true, icon: true }
+          }
+        }
+      }),
+      prisma.serviceProviderAttachment.count({
+        where: { serviceProviderId: providerId, isActive: true }
+      }),
+      prisma.serviceProviderAssignment.count({
+        where: { providerId, status: 'ACTIVE' }
+      })
+    ]);
+
+    if (!provider) {
+      return res.status(404).json({ message: 'Service provider profile not found' });
+    }
+
     const providerSafe = {
       id: provider.id,
       name: provider.name,
@@ -62,18 +89,13 @@ export const getProfile = async (req, res) => {
       serviceContract: provider.serviceContract,
       chargeAmount: provider.chargeAmount,
       chargeFrequency: provider.chargeFrequency,
+      notes: provider.notes,               // NEW
+      serviceRegion: provider.serviceRegion, // NEW
+      isActive: provider.isActive,          // NEW
+      category: provider.category,          // NEW relation
     };
 
-    // Property count = union of join-table rows + legacy single-property FK.
     const propertyCount = req.serviceProviderPropertyIds.length;
-
-    // Attachment count for a quick dashboard stat.
-    const attachmentCount = await prisma.serviceProviderAttachment.count({
-      where: {
-        serviceProviderId: req.serviceProviderProfileId,
-        isActive: true,
-      }
-    });
 
     res.json({
       success: true,
@@ -82,6 +104,7 @@ export const getProfile = async (req, res) => {
         stats: {
           propertyCount,
           attachmentCount,
+          activeAssignmentCount,
         }
       }
     });
@@ -92,16 +115,12 @@ export const getProfile = async (req, res) => {
 };
 
 // ======================================================
-// PROPERTIES
+// PROPERTIES (unchanged)
 // ======================================================
 
 // @desc    List properties the provider serves
 // @route   GET /api/portal/provider/properties
 // @access  Private (SERVICE_PROVIDER)
-//
-// The provider's reachable property IDs come from requireServiceProviderScope
-// (union of ServiceProviderProperty + legacy propertyId). We re-verify by
-// applying that set as a `where` filter — belt and suspenders.
 export const getProperties = async (req, res) => {
   try {
     const propertyIds = req.serviceProviderPropertyIds;
@@ -124,8 +143,6 @@ export const getProperties = async (req, res) => {
         form: true,
         usage: true,
         image: true,
-        // Explicitly NOT selected: accountName, accountNo, bank, branch,
-        // branchCode, commissionFee, managerId, manager, landlord, landlordId.
       },
       orderBy: { name: 'asc' }
     });
@@ -137,6 +154,144 @@ export const getProperties = async (req, res) => {
     });
   } catch (error) {
     console.error('Provider portal getProperties error:', error);
+    res.status(400).json({ message: error.message });
+  }
+};
+
+// ======================================================
+// ASSIGNMENTS (new — ServiceProviderAssignment)
+// ======================================================
+
+// @desc    List own assignments (jurisdiction, role, lifecycle, pricing)
+// @route   GET /api/portal/provider/assignments?status=ACTIVE
+// @access  Private (SERVICE_PROVIDER)
+export const getMyAssignments = async (req, res) => {
+  try {
+    const providerId = req.serviceProviderProfileId;
+    const { status } = req.query;
+
+    const where = { providerId };
+    if (status) {
+      if (!ASSIGNMENT_STATUSES.includes(status)) {
+        return res.status(400).json({
+          message: `status must be one of: ${ASSIGNMENT_STATUSES.join(', ')}`
+        });
+      }
+      where.status = status;
+    }
+
+    const assignments = await prisma.serviceProviderAssignment.findMany({
+      where,
+      include: {
+        property: { select: { id: true, name: true, address: true } },
+        unit: { select: { id: true, unitNo: true, type: true, floor: true } },
+        role: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    res.json({
+      success: true,
+      count: assignments.length,
+      data: assignments
+    });
+  } catch (error) {
+    console.error('Provider portal getMyAssignments error:', error);
+    res.status(400).json({ message: error.message });
+  }
+};
+
+// ======================================================
+// ACTIVITY LOG (new — ServiceProviderActivityLog)
+// ======================================================
+
+// @desc    Log a provider activity (visitor registered, garbage collected, ...)
+// @route   POST /api/portal/provider/activities
+// @body    { action, staffId?, assignmentId?, targetType?, targetId?, metadata? }
+// @access  Private (SERVICE_PROVIDER)
+export const createActivity = async (req, res) => {
+  try {
+    const providerId = req.serviceProviderProfileId;
+    const { action, staffId, assignmentId, targetType, targetId, metadata } = req.body;
+
+    if (!action || typeof action !== 'string') {
+      return res.status(400).json({ message: 'action is required' });
+    }
+
+    // Optional staff reference must belong to this provider.
+    if (staffId) {
+      const staff = await prisma.serviceProviderStaff.findFirst({
+        where: { id: staffId, providerId },
+        select: { id: true }
+      });
+      if (!staff) {
+        return res.status(404).json({ message: 'Staff member not found for this provider' });
+      }
+    }
+
+    // Optional assignment reference must belong to this provider.
+    if (assignmentId) {
+      const assignment = await prisma.serviceProviderAssignment.findFirst({
+        where: { id: assignmentId, providerId },
+        select: { id: true }
+      });
+      if (!assignment) {
+        return res.status(404).json({ message: 'Assignment not found for this provider' });
+      }
+    }
+
+    const log = await prisma.serviceProviderActivityLog.create({
+      data: {
+        providerId,
+        staffId: staffId || null,
+        assignmentId: assignmentId || null,
+        action,
+        targetType: targetType || null,
+        targetId: targetId || null,
+        metadata: metadata ?? undefined,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent'),
+      }
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Activity logged successfully',
+      data: log
+    });
+  } catch (error) {
+    console.error('Provider portal createActivity error:', error);
+    res.status(400).json({ message: error.message });
+  }
+};
+
+// @desc    List own activity logs
+// @route   GET /api/portal/provider/activities?action=&assignmentId=&take=
+// @access  Private (SERVICE_PROVIDER)
+export const listActivity = async (req, res) => {
+  try {
+    const providerId = req.serviceProviderProfileId;
+    const { action, assignmentId, take } = req.query;
+
+    const where = { providerId };
+    if (action) where.action = action;
+    if (assignmentId) where.assignmentId = assignmentId;
+
+    const limit = Math.min(parseInt(take, 10) || 50, 200);
+
+    const logs = await prisma.serviceProviderActivityLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: limit
+    });
+
+    res.json({
+      success: true,
+      count: logs.length,
+      data: logs
+    });
+  } catch (error) {
+    console.error('Provider portal listActivity error:', error);
     res.status(400).json({ message: error.message });
   }
 };
@@ -197,9 +352,7 @@ export const getAttachments = async (req, res) => {
 //
 // Reuses the SAME disk path convention as the staff provider controller:
 //   service-providers/{providerId}/{timestamp-random-ext}
-// and the SAME `uploadDocument` storage helper. This keeps files
-// co-located so ADMIN/MANAGER can view a provider's uploads through the
-// existing staff serviceProvider.routes.js.
+// and the SAME `uploadDocument` storage helper.
 export const uploadAttachment = async (req, res) => {
   try {
     const providerId = req.serviceProviderProfileId;
@@ -210,9 +363,6 @@ export const uploadAttachment = async (req, res) => {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
-    // Confirm the provider row exists (defense in depth — scope
-    // middleware already verified it, but this catches the very rare
-    // race where the row was deleted between middleware and handler).
     const provider = await prisma.serviceProvider.findUnique({
       where: { id: providerId },
       select: { id: true }
@@ -221,9 +371,6 @@ export const uploadAttachment = async (req, res) => {
       return res.status(404).json({ message: 'Service provider profile not found' });
     }
 
-    // Read the temp file that multer wrote to disk, then re-upload via
-    // uploadDocument to the canonical provider path. Same pipeline as
-    // the staff provider controller.
     const fileBuffer = await fs.promises.readFile(req.file.path);
 
     const fileExtension = path.extname(req.file.originalname);
@@ -232,8 +379,6 @@ export const uploadAttachment = async (req, res) => {
 
     const { url } = await uploadDocument(fileBuffer, filePath);
 
-    // Clean up multer's temp file. If it fails, log but continue — the
-    // canonical upload already succeeded.
     try {
       await fs.promises.unlink(req.file.path);
     } catch (unlinkErr) {
@@ -279,8 +424,6 @@ export const uploadAttachment = async (req, res) => {
     });
   } catch (error) {
     console.error('Provider portal uploadAttachment error:', error);
-    // Best-effort cleanup if multer wrote a temp file and we failed
-    // after reading it (e.g., uploadDocument threw).
     try {
       if (req.file?.path) await fs.promises.unlink(req.file.path);
     } catch (_) { /* ignore */ }
@@ -301,7 +444,6 @@ export const updateAttachment = async (req, res) => {
     const providerId = req.serviceProviderProfileId;
     const { description, category, expiryDate, version } = req.body;
 
-    // Anti-IDOR: single query scoped by both id and providerId.
     const existing = await prisma.serviceProviderAttachment.findFirst({
       where: { id: attachmentId, serviceProviderId: providerId, isActive: true },
     });
@@ -355,11 +497,6 @@ export const updateAttachment = async (req, res) => {
 // @desc    Delete own attachment (soft-delete row + hard-delete file)
 // @route   DELETE /api/portal/provider/attachments/:attachmentId
 // @access  Private (SERVICE_PROVIDER)
-//
-// We soft-delete the row (isActive = false) so staff still see an
-// audit trail if needed, but we hard-delete the file from disk to
-// avoid orphan storage. Matches the staff provider controller's
-// physical-file deletion behavior.
 export const deleteAttachment = async (req, res) => {
   try {
     const { attachmentId } = req.params;
@@ -372,8 +509,6 @@ export const deleteAttachment = async (req, res) => {
       return res.status(404).json({ message: 'Attachment not found' });
     }
 
-    // Best-effort: delete the physical file. If it's already gone,
-    // don't fail the request — the DB state is what matters.
     try {
       const fullPath = resolveUploadPath(existing.fileUrl);
       if (fs.existsSync(fullPath)) {
@@ -383,7 +518,6 @@ export const deleteAttachment = async (req, res) => {
       console.warn('Failed to delete attachment file:', fileErr);
     }
 
-    // Soft-delete the row.
     await prisma.serviceProviderAttachment.update({
       where: { id: attachmentId },
       data: { isActive: false },
@@ -472,6 +606,6 @@ export const downloadAttachment = async (req, res) => {
 };
 
 // Suppress unused import warning for assertIn — kept here so future
-// endpoints (e.g., when ServiceJob lands) can use it without touching
-// the import block again.
+// endpoints (e.g., per-assignment capability checks) can use it without
+// touching the import block again.
 void assertIn;

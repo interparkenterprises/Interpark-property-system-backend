@@ -1068,6 +1068,72 @@ export const resendInvitation = async (req, res) => {
   }
 };
 
+// @desc    Get the portal user linked to a given profile (landlord/tenant/sp)
+// @route   GET /api/auth/users/by-profile/:role/:profileId
+// @access  Private (ADMIN; MANAGER scoped to their properties)
+export const getPortalUserByProfile = async (req, res) => {
+  try {
+    const actorId = req.user.id;
+    const actorRole = req.user.role;
+
+    if (actorRole !== 'ADMIN' && actorRole !== 'MANAGER') {
+      return res.status(403).json({ message: 'Only ADMIN or MANAGER can view portal users' });
+    }
+
+    const { role, profileId } = req.params;
+
+    if (!isPortalRole(role)) {
+      return res.status(400).json({
+        message: `role must be one of: ${PORTAL_ROLES.join(', ')}`,
+      });
+    }
+    if (!profileId) {
+      return res.status(400).json({ message: 'profileId is required' });
+    }
+
+    // MANAGER scope check mirrors invite/resend/suspend.
+    if (actorRole === 'MANAGER') {
+      const allowed = await canManageProfileForRole({
+        actorId, actorRole, role, profileId,
+      });
+      if (!allowed) {
+        return res.status(403).json({
+          message: 'You do not have permission to view this portal user.',
+        });
+      }
+    }
+
+    const { fkField } = PORTAL_PROFILE_MAP[role];
+
+    const user = await prisma.user.findFirst({
+      where: { [fkField]: profileId, role },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        isApproved: true,
+        isManagedUser: true,
+        createdByManagerId: true,
+        canManagerLogin: true,
+        lastLoginAt: true,
+        createdAt: true,
+        accountStatus: true,
+        landlordProfileId: true,
+        tenantProfileId: true,
+        serviceProviderProfileId: true,
+      },
+    });
+
+    // Return null body when no user exists — it's a legitimate
+    // "not invited yet" state, not an error.
+    return res.json({ user: user ?? null });
+  } catch (error) {
+    console.error('Get portal user by profile error:', error);
+    res.status(400).json({ message: error.message });
+  }
+};
+
 // @desc    Suspend a portal user
 // @route   POST /api/auth/users/:id/suspend
 // @access  Private (ADMIN, MANAGER scoped)

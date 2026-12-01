@@ -1,27 +1,31 @@
 import prisma from "../lib/prisma.js";
 import fs from 'fs/promises';
 import permissionService from "../services/permissionService.js";
-import { uploadDocument, deleteDocument, fileExists } from "../utils/uploadHelper.js";
+import { uploadDocument, deleteDocument } from "../utils/uploadHelper.js";
 import path from 'path';
 import { createReadStream } from 'fs';
+
+// ======================================================
+// ACCESS HELPERS (unchanged behavior)
+// ======================================================
 
 // Helper function to check if user has access to a property
 const checkPropertyAccess = async (userId, userRole, propertyId, requiredPermission = 'canView') => {
   if (userRole === 'ADMIN') {
     return true;
   }
-  
+
   if (userRole === 'MANAGER') {
     const property = await prisma.property.findFirst({
       where: { id: propertyId, managerId: userId }
     });
     return !!property;
   }
-  
+
   if (userRole === 'USER') {
     return await permissionService.checkPropertyAccess(userId, propertyId, requiredPermission);
   }
-  
+
   return false;
 };
 
@@ -30,7 +34,7 @@ const checkServiceProviderWriteAccess = async (userId, userRole, providerId = nu
   if (userRole === 'ADMIN') {
     return true;
   }
-  
+
   if (userRole === 'MANAGER') {
     if (providerId) {
       const provider = await prisma.serviceProvider.findUnique({
@@ -42,7 +46,7 @@ const checkServiceProviderWriteAccess = async (userId, userRole, providerId = nu
     }
     return true;
   }
-  
+
   if (userRole === 'USER') {
     if (providerId) {
       const provider = await prisma.serviceProvider.findUnique({
@@ -54,21 +58,85 @@ const checkServiceProviderWriteAccess = async (userId, userRole, providerId = nu
     }
     return false; // USER needs a specific property to create
   }
-  
+
   return false;
+};
+
+// ======================================================
+// NEW-SCHEMA HELPERS
+// ======================================================
+
+// Shared include. `category` is the new ServiceCategory relation added
+// by the schema upgrade; _count surfaces the new assignments/staff
+// relations without extra queries.
+const providerInclude = {
+  property: true,
+  category: { select: { id: true, name: true, code: true, color: true, icon: true } },
+  attachments: {
+    where: { isActive: true },
+    orderBy: { uploadedAt: 'desc' }
+  },
+  _count: { select: { assignments: true, staff: true } }
+};
+
+// Whitelist of writable provider fields. The four marked NEW fields are
+// added by the schema upgrade (all nullable/defaulted, so omitting them
+// keeps the old request bodies working).
+const pickProviderWriteFields = (body = {}) => {
+  const data = {};
+  if (body.name !== undefined) data.name = body.name;
+  if (body.contact !== undefined) data.contact = body.contact;
+  if (body.contractPeriod !== undefined) data.contractPeriod = body.contractPeriod;
+  if (body.serviceContract !== undefined) data.serviceContract = body.serviceContract;
+  if (body.chargeAmount !== undefined) data.chargeAmount = parseFloat(body.chargeAmount);
+  if (body.chargeFrequency !== undefined) data.chargeFrequency = body.chargeFrequency;
+  if (body.categoryId !== undefined) data.categoryId = body.categoryId || null;      // NEW
+  if (body.isActive !== undefined) data.isActive = body.isActive === true || body.isActive === 'true'; // NEW
+  if (body.notes !== undefined) data.notes = body.notes;                              // NEW
+  if (body.serviceRegion !== undefined) data.serviceRegion = body.serviceRegion;      // NEW
+  return data;
+};
+
+// Validate an optional categoryId against the new ServiceCategory model.
+const validateCategoryId = async (categoryId) => {
+  if (!categoryId) return;
+  const category = await prisma.serviceCategory.findUnique({
+    where: { id: categoryId },
+    select: { id: true, isActive: true }
+  });
+  if (!category || !category.isActive) {
+    const err = new Error('Invalid or inactive service category');
+    err.statusCode = 400;
+    throw err;
+  }
+};
+
+// NEW: optional list filters from the querystring
+// (?categoryId=&isActive=&serviceRegion=&q=)
+const buildProviderFilters = (query = {}) => {
+  const where = {};
+  if (query.categoryId) where.categoryId = query.categoryId;
+  if (query.isActive !== undefined && query.isActive !== '') {
+    where.isActive = query.isActive === 'true';
+  }
+  if (query.serviceRegion) {
+    where.serviceRegion = { contains: query.serviceRegion, mode: 'insensitive' };
+  }
+  if (query.q) {
+    where.OR = [
+      { name: { contains: query.q, mode: 'insensitive' } },
+      { email: { contains: query.q, mode: 'insensitive' } },
+      { contact: { contains: query.q, mode: 'insensitive' } }
+    ];
+  }
+  return where;
 };
 
 // Helper to get service provider with permission check
 const getServiceProviderWithAccess = async (id, userId, userRole) => {
   const provider = await prisma.serviceProvider.findUnique({
     where: { id },
-    include: { 
-      property: true,
-      attachments: {
-        where: { isActive: true },
-        orderBy: { uploadedAt: 'desc' }
-      }
-    }
+    include: providerInclude
   });
 
   if (!provider) {
@@ -87,74 +155,40 @@ const getServiceProviderWithAccess = async (id, userId, userRole) => {
 // SERVICE PROVIDER CRUD OPERATIONS
 // =============================================
 
-// @desc    Get all service providers
+// @desc    Get all service providers (NEW optional filters: categoryId, isActive, serviceRegion, q)
 // @route   GET /api/service-providers
 // @access  Private
 export const getServiceProviders = async (req, res) => {
   try {
     const userId = req.user.id;
     const userRole = req.user.role;
+    const filters = buildProviderFilters(req.query);
 
-    let providers;
-
+    let scopeWhere;
     if (userRole === 'ADMIN') {
-      // Admin sees all service providers with their attachments
-      providers = await prisma.serviceProvider.findMany({
-        include: { 
-          property: true,
-          attachments: {
-            where: { isActive: true },
-            orderBy: { uploadedAt: 'desc' }
-          }
-        },
-        orderBy: { name: 'asc' }
-      });
+      scopeWhere = {};
     } else if (userRole === 'MANAGER') {
-      // Manager sees service providers for their properties
-      providers = await prisma.serviceProvider.findMany({
-        where: {
-          property: {
-            managerId: userId
-          }
-        },
-        include: { 
-          property: true,
-          attachments: {
-            where: { isActive: true },
-            orderBy: { uploadedAt: 'desc' }
-          }
-        },
-        orderBy: { name: 'asc' }
-      });
+      scopeWhere = { property: { managerId: userId } };
     } else if (userRole === 'USER') {
-      // USER sees service providers for accessible properties
       const accessiblePropertyIds = await permissionService.getAccessiblePropertyIds(userId, userRole);
-      
       if (accessiblePropertyIds.length === 0) {
         return res.json([]);
       }
-      
-      providers = await prisma.serviceProvider.findMany({
-        where: {
-          propertyId: { in: accessiblePropertyIds }
-        },
-        include: { 
-          property: true,
-          attachments: {
-            where: { isActive: true },
-            orderBy: { uploadedAt: 'desc' }
-          }
-        },
-        orderBy: { name: 'asc' }
-      });
+      scopeWhere = { propertyId: { in: accessiblePropertyIds } };
     } else {
       return res.status(403).json({ message: 'Access denied' });
     }
 
+    const providers = await prisma.serviceProvider.findMany({
+      where: { AND: [scopeWhere, filters] },
+      include: providerInclude,
+      orderBy: { name: 'asc' }
+    });
+
     res.json(providers);
   } catch (error) {
     console.error('Get service providers error:', error);
-    res.status(400).json({ message: error.message });
+    res.status(error.statusCode || 400).json({ message: error.message });
   }
 };
 
@@ -167,22 +201,15 @@ export const getServiceProvidersByProperty = async (req, res) => {
     const userRole = req.user.role;
     const { propertyId } = req.params;
 
-    // Check property access
     const hasAccess = await checkPropertyAccess(userId, userRole, propertyId, 'canView');
-    
     if (!hasAccess) {
       return res.status(403).json({ message: 'Access denied to this property' });
     }
 
     const providers = await prisma.serviceProvider.findMany({
       where: { propertyId },
-      include: { 
-        property: true,
-        attachments: {
-          where: { isActive: true },
-          orderBy: { uploadedAt: 'desc' }
-        }
-      }
+      include: providerInclude,
+      orderBy: { name: 'asc' }
     });
 
     res.json(providers);
@@ -213,54 +240,46 @@ export const getServiceProvider = async (req, res) => {
   }
 };
 
-// @desc    Create service provider
+// @desc    Create service provider (NEW fields: categoryId, isActive, notes, serviceRegion)
 // @route   POST /api/service-providers
 // @access  Private
 export const createServiceProvider = async (req, res) => {
   try {
     const userId = req.user.id;
     const userRole = req.user.role;
-    const {
-      propertyId,
-      name,
-      contact,
-      contractPeriod,
-      serviceContract,
-      chargeAmount,
-      chargeFrequency,
-    } = req.body;
+    const { propertyId, email } = req.body;
 
-    // Check if user has write access to the property
     const hasWriteAccess = await checkPropertyAccess(userId, userRole, propertyId, 'canEdit');
-    
     if (!hasWriteAccess) {
       return res.status(403).json({ message: 'Access denied. You do not have permission to create service providers for this property.' });
     }
 
+    const data = pickProviderWriteFields(req.body);
+    if (!data.name) {
+      return res.status(400).json({ message: 'name is required' });
+    }
+    if (data.chargeAmount === undefined || Number.isNaN(data.chargeAmount)) {
+      return res.status(400).json({ message: 'chargeAmount is required and must be a number' });
+    }
+    await validateCategoryId(data.categoryId);
+
     const provider = await prisma.serviceProvider.create({
       data: {
         propertyId,
-        name,
-        contact,
-        contractPeriod,
-        serviceContract,
-        chargeAmount: parseFloat(chargeAmount),
-        chargeFrequency,
+        email: email ?? undefined,
+        ...data
       },
-      include: { 
-        property: true,
-        attachments: true
-      }
+      include: providerInclude
     });
 
     res.status(201).json(provider);
   } catch (error) {
     console.error('Create service provider error:', error);
-    res.status(400).json({ message: error.message });
+    res.status(error.statusCode || 400).json({ message: error.message });
   }
 };
 
-// @desc    Update service provider
+// @desc    Update service provider (NEW fields: categoryId, isActive, notes, serviceRegion)
 // @route   PUT /api/service-providers/:id
 // @access  Private
 export const updateServiceProvider = async (req, res) => {
@@ -268,16 +287,7 @@ export const updateServiceProvider = async (req, res) => {
     const userId = req.user.id;
     const userRole = req.user.role;
     const { id } = req.params;
-    const {
-      name,
-      contact,
-      contractPeriod,
-      serviceContract,
-      chargeAmount,
-      chargeFrequency,
-    } = req.body;
 
-    // Check if service provider exists and get property info
     const existingProvider = await prisma.serviceProvider.findUnique({
       where: { id },
       include: { property: true }
@@ -287,36 +297,24 @@ export const updateServiceProvider = async (req, res) => {
       return res.status(404).json({ message: 'Service provider not found' });
     }
 
-    // Check write access
     const hasWriteAccess = await checkServiceProviderWriteAccess(userId, userRole, id);
-    
     if (!hasWriteAccess) {
       return res.status(403).json({ message: 'Access denied. You do not have permission to update this service provider.' });
     }
 
+    const data = pickProviderWriteFields(req.body);
+    await validateCategoryId(data.categoryId);
+
     const provider = await prisma.serviceProvider.update({
       where: { id },
-      data: {
-        name,
-        contact,
-        contractPeriod,
-        serviceContract,
-        chargeAmount: chargeAmount ? parseFloat(chargeAmount) : undefined,
-        chargeFrequency,
-      },
-      include: { 
-        property: true,
-        attachments: {
-          where: { isActive: true },
-          orderBy: { uploadedAt: 'desc' }
-        }
-      }
+      data,
+      include: providerInclude
     });
 
     res.json(provider);
   } catch (error) {
     console.error('Update service provider error:', error);
-    res.status(400).json({ message: error.message });
+    res.status(error.statusCode || 400).json({ message: error.message });
   }
 };
 
@@ -329,10 +327,9 @@ export const deleteServiceProvider = async (req, res) => {
     const userRole = req.user.role;
     const { id } = req.params;
 
-    // Check if service provider exists and get property info
     const existingProvider = await prisma.serviceProvider.findUnique({
       where: { id },
-      include: { 
+      include: {
         property: true,
         attachments: true // Include attachments to delete them
       }
@@ -342,9 +339,7 @@ export const deleteServiceProvider = async (req, res) => {
       return res.status(404).json({ message: 'Service provider not found' });
     }
 
-    // Check write access
     const hasWriteAccess = await checkServiceProviderWriteAccess(userId, userRole, id);
-    
     if (!hasWriteAccess) {
       return res.status(403).json({ message: 'Access denied. You do not have permission to delete this service provider.' });
     }
@@ -358,12 +353,13 @@ export const deleteServiceProvider = async (req, res) => {
       }
     }
 
-    // Delete the service provider (cascade will delete attachments)
+    // Cascades to attachments, propertyLinks, assignments, staff and
+    // activity logs (onDelete: Cascade in the upgraded schema).
     await prisma.serviceProvider.delete({
       where: { id }
     });
 
-    res.json({ 
+    res.json({
       message: 'Service provider deleted successfully',
       attachmentsDeleted: existingProvider.attachments.length
     });
@@ -374,7 +370,7 @@ export const deleteServiceProvider = async (req, res) => {
 };
 
 // =============================================
-// SERVICE PROVIDER ATTACHMENT OPERATIONS
+// SERVICE PROVIDER ATTACHMENT OPERATIONS (unchanged)
 // =============================================
 
 // @desc    Get all attachments for a service provider
@@ -411,7 +407,6 @@ export const uploadAttachment = async (req, res) => {
     const { id } = req.params;
     const { description, category, expiryDate, version } = req.body;
 
-    // Check if service provider exists and user has access
     const provider = await prisma.serviceProvider.findUnique({
       where: { id },
       include: { property: true }
@@ -426,31 +421,24 @@ export const uploadAttachment = async (req, res) => {
       return res.status(403).json({ message: 'Access denied. You do not have permission to upload attachments for this service provider.' });
     }
 
-    // Check if file was uploaded
     if (!req.file) {
       return res.status(400).json({ message: 'No file uploaded' });
     }
 
-    // READ THE FILE FROM DISK (since we're using diskStorage)
     const fileBuffer = await fs.readFile(req.file.path);
 
-    // Generate file path
     const fileExtension = path.extname(req.file.originalname);
     const fileName = `${Date.now()}-${Math.round(Math.random() * 1E9)}${fileExtension}`;
     const filePath = `service-providers/${id}/${fileName}`;
 
-    // Upload to storage (this will save the file to the final location)
     const { url } = await uploadDocument(fileBuffer, filePath);
 
-    // Clean up the temporary file from multer's upload directory
     try {
       await fs.unlink(req.file.path);
     } catch (unlinkError) {
       console.warn('Failed to delete temporary file:', unlinkError);
-      // Don't throw error, just log it
     }
 
-    // Create attachment record
     const attachment = await prisma.serviceProviderAttachment.create({
       data: {
         serviceProviderId: id,
@@ -467,11 +455,7 @@ export const uploadAttachment = async (req, res) => {
       },
       include: {
         uploadedBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true
-          }
+          select: { id: true, name: true, email: true }
         }
       }
     });
@@ -487,6 +471,21 @@ export const uploadAttachment = async (req, res) => {
   }
 };
 
+// Shared loader for single-attachment endpoints.
+const getAttachmentWithContext = async (attachmentId) => {
+  return prisma.serviceProviderAttachment.findUnique({
+    where: { id: attachmentId },
+    include: {
+      serviceProvider: {
+        include: { property: true }
+      },
+      uploadedBy: {
+        select: { id: true, name: true, email: true }
+      }
+    }
+  });
+};
+
 // @desc    Update attachment metadata
 // @route   PUT /api/service-providers/attachments/:attachmentId
 // @access  Private
@@ -497,7 +496,6 @@ export const updateAttachment = async (req, res) => {
     const { attachmentId } = req.params;
     const { description, category, expiryDate, version, isActive } = req.body;
 
-    // Get the attachment with service provider info
     const attachment = await prisma.serviceProviderAttachment.findUnique({
       where: { id: attachmentId },
       include: {
@@ -511,13 +509,11 @@ export const updateAttachment = async (req, res) => {
       return res.status(404).json({ message: 'Attachment not found' });
     }
 
-    // Check write access
     const hasWriteAccess = await checkServiceProviderWriteAccess(userId, userRole, attachment.serviceProviderId);
     if (!hasWriteAccess) {
       return res.status(403).json({ message: 'Access denied. You do not have permission to update this attachment.' });
     }
 
-    // Update attachment
     const updatedAttachment = await prisma.serviceProviderAttachment.update({
       where: { id: attachmentId },
       data: {
@@ -529,18 +525,10 @@ export const updateAttachment = async (req, res) => {
       },
       include: {
         uploadedBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true
-          }
+          select: { id: true, name: true, email: true }
         },
         serviceProvider: {
-          select: {
-            id: true,
-            name: true,
-            propertyId: true
-          }
+          select: { id: true, name: true, propertyId: true }
         }
       }
     });
@@ -565,7 +553,6 @@ export const deleteAttachment = async (req, res) => {
     const userRole = req.user.role;
     const { attachmentId } = req.params;
 
-    // Get the attachment with service provider info
     const attachment = await prisma.serviceProviderAttachment.findUnique({
       where: { id: attachmentId },
       include: {
@@ -579,30 +566,20 @@ export const deleteAttachment = async (req, res) => {
       return res.status(404).json({ message: 'Attachment not found' });
     }
 
-    // Check write access
     const hasWriteAccess = await checkServiceProviderWriteAccess(userId, userRole, attachment.serviceProviderId);
     if (!hasWriteAccess) {
       return res.status(403).json({ message: 'Access denied. You do not have permission to delete this attachment.' });
     }
 
-    // Delete file from storage
     try {
       await deleteDocument(attachment.fileUrl);
     } catch (error) {
       console.warn(`Failed to delete file from storage: ${attachment.fileUrl}`, error);
     }
 
-    // Delete attachment record (hard delete or soft delete)
-    // Option 1: Hard delete
     await prisma.serviceProviderAttachment.delete({
       where: { id: attachmentId }
     });
-
-    // Option 2: Soft delete (uncomment if you want soft delete)
-    // await prisma.serviceProviderAttachment.update({
-    //   where: { id: attachmentId },
-    //   data: { isActive: false }
-    // });
 
     res.json({
       success: true,
@@ -623,27 +600,12 @@ export const getAttachment = async (req, res) => {
     const userRole = req.user.role;
     const { attachmentId } = req.params;
 
-    const attachment = await prisma.serviceProviderAttachment.findUnique({
-      where: { id: attachmentId },
-      include: {
-        serviceProvider: {
-          include: { property: true }
-        },
-        uploadedBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true
-          }
-        }
-      }
-    });
+    const attachment = await getAttachmentWithContext(attachmentId);
 
     if (!attachment) {
       return res.status(404).json({ message: 'Attachment not found' });
     }
 
-    // Check view access
     const hasAccess = await checkPropertyAccess(userId, userRole, attachment.serviceProvider.propertyId, 'canView');
     if (!hasAccess) {
       return res.status(403).json({ message: 'Access denied to this attachment' });
@@ -687,66 +649,62 @@ export const getAttachmentsByCategory = async (req, res) => {
   }
 };
 
+// Shared streaming logic for preview (inline) and download (attachment).
+const streamAttachmentFile = async (req, res, disposition) => {
+  const { attachmentId } = req.params;
+
+  const attachment = await prisma.serviceProviderAttachment.findUnique({
+    where: { id: attachmentId },
+    include: {
+      serviceProvider: {
+        include: { property: true }
+      }
+    }
+  });
+
+  if (!attachment) {
+    return res.status(404).json({ message: 'Attachment not found' });
+  }
+
+  const hasAccess = await checkPropertyAccess(req.user.id, req.user.role, attachment.serviceProvider.propertyId, 'canView');
+  if (!hasAccess) {
+    return res.status(403).json({ message: 'Access denied to this attachment' });
+  }
+
+  const filePath = attachment.fileUrl.replace(/^.*\/uploads\//, '');
+  const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
+  const fullPath = path.join(uploadDir, filePath);
+
+  try {
+    await fs.access(fullPath);
+  } catch (error) {
+    return res.status(404).json({ message: 'File not found on server' });
+  }
+
+  const stats = await fs.stat(fullPath);
+  const contentType = getContentType(path.extname(fullPath).toLowerCase());
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Length', stats.size);
+  res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(attachment.fileName)}"`);
+
+  if (disposition === 'inline') {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+  } else {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
+
+  createReadStream(fullPath).pipe(res);
+};
 
 // @desc    Preview an attachment (serve file inline)
 // @route   GET /api/service-providers/attachments/:attachmentId/preview
 // @access  Private
 export const previewAttachment = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const userRole = req.user.role;
-    const { attachmentId } = req.params;
-
-    // Get the attachment with service provider info
-    const attachment = await prisma.serviceProviderAttachment.findUnique({
-      where: { id: attachmentId },
-      include: {
-        serviceProvider: {
-          include: { property: true }
-        }
-      }
-    });
-
-    if (!attachment) {
-      return res.status(404).json({ message: 'Attachment not found' });
-    }
-
-    // Check view access
-    const hasAccess = await checkPropertyAccess(userId, userRole, attachment.serviceProvider.propertyId, 'canView');
-    if (!hasAccess) {
-      return res.status(403).json({ message: 'Access denied to this attachment' });
-    }
-
-    // Get the file path from the URL
-    const filePath = attachment.fileUrl.replace(/^.*\/uploads\//, '');
-    const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-    const fullPath = path.join(uploadDir, filePath);
-
-    // Check if file exists
-    try {
-      await fs.access(fullPath);
-    } catch (error) {
-      return res.status(404).json({ message: 'File not found on server' });
-    }
-
-    // Get file stats
-    const stats = await fs.stat(fullPath);
-
-    // Determine content type
-    const fileExtension = path.extname(fullPath).toLowerCase();
-    const contentType = getContentType(fileExtension);
-
-    // Set headers for inline preview
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', stats.size);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(attachment.fileName)}"`);
-    
-    // For images, allow caching
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-
-    // Stream the file - USING IMPORTED createReadStream
-    const fileStream = createReadStream(fullPath);
-    fileStream.pipe(res);
+    await streamAttachmentFile(req, res, 'inline');
   } catch (error) {
     console.error('Preview attachment error:', error);
     res.status(400).json({ message: error.message });
@@ -758,62 +716,7 @@ export const previewAttachment = async (req, res) => {
 // @access  Private
 export const downloadAttachment = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const userRole = req.user.role;
-    const { attachmentId } = req.params;
-
-    // Get the attachment with service provider info
-    const attachment = await prisma.serviceProviderAttachment.findUnique({
-      where: { id: attachmentId },
-      include: {
-        serviceProvider: {
-          include: { property: true }
-        }
-      }
-    });
-
-    if (!attachment) {
-      return res.status(404).json({ message: 'Attachment not found' });
-    }
-
-    // Check view access
-    const hasAccess = await checkPropertyAccess(userId, userRole, attachment.serviceProvider.propertyId, 'canView');
-    if (!hasAccess) {
-      return res.status(403).json({ message: 'Access denied to this attachment' });
-    }
-
-    // Get the file path from the URL
-    const filePath = attachment.fileUrl.replace(/^.*\/uploads\//, '');
-    const uploadDir = process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-    const fullPath = path.join(uploadDir, filePath);
-
-    // Check if file exists
-    try {
-      await fs.access(fullPath);
-    } catch (error) {
-      return res.status(404).json({ message: 'File not found on server' });
-    }
-
-    // Get file stats
-    const stats = await fs.stat(fullPath);
-
-    // Determine content type
-    const fileExtension = path.extname(fullPath).toLowerCase();
-    const contentType = getContentType(fileExtension);
-
-    // Set headers for download
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', stats.size);
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(attachment.fileName)}"`);
-    
-    // No caching for downloads
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-
-    // Stream the file - USING IMPORTED createReadStream
-    const fileStream = createReadStream(fullPath);
-    fileStream.pipe(res);
+    await streamAttachmentFile(req, res, 'attachment');
   } catch (error) {
     console.error('Download attachment error:', error);
     res.status(400).json({ message: error.message });
@@ -829,27 +732,17 @@ export const getAttachmentUrl = async (req, res) => {
     const userRole = req.user.role;
     const { attachmentId } = req.params;
 
-    // Get the attachment with service provider info
-    const attachment = await prisma.serviceProviderAttachment.findUnique({
-      where: { id: attachmentId },
-      include: {
-        serviceProvider: {
-          include: { property: true }
-        }
-      }
-    });
+    const attachment = await getAttachmentWithContext(attachmentId);
 
     if (!attachment) {
       return res.status(404).json({ message: 'Attachment not found' });
     }
 
-    // Check view access
     const hasAccess = await checkPropertyAccess(userId, userRole, attachment.serviceProvider.propertyId, 'canView');
     if (!hasAccess) {
       return res.status(403).json({ message: 'Access denied to this attachment' });
     }
 
-    // Generate a temporary download URL (you can add expiry time if needed)
     const baseUrl = process.env.BASE_URL || 'http://localhost:5000';
     const downloadUrl = `${baseUrl}/api/service-providers/attachments/${attachmentId}/download`;
     const previewUrl = `${baseUrl}/api/service-providers/attachments/${attachmentId}/preview`;

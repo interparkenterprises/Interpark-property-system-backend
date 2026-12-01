@@ -60,6 +60,8 @@ model User {
   approvedTasks              ToDo[]                      @relation("ApprovedTasks")
   reviewedTasks              ToDo[]                      @relation("ReviewedTasks")
   serviceProviderAttachments ServiceProviderAttachment[]
+  serviceProviderStaff   ServiceProviderStaff[]      @relation("StaffProviderUser")
+  serviceAssignmentsMade ServiceProviderAssignment[] @relation("ServiceAssignmentsMade")
 
     // NEW: Other Income Relations - ADD THESE LINES
   otherIncomesCreated        OtherIncome[]               @relation("OtherIncomeCreator")
@@ -131,6 +133,9 @@ model Property {
   roleAccess CustomRolePropertyAccess[]
   userAccess PropertyAccess[]
   serviceProviderLinks  ServiceProviderProperty[]
+    // ---- service-provider back-relations ----
+  serviceProviderAssignments ServiceProviderAssignment[]
+  serviceJurisdictions       ServiceJurisdiction[]
 }
 
 
@@ -404,6 +409,7 @@ model Unit {
   tenants       Tenant[] 
   property      Property       @relation(fields: [propertyId], references: [id])
   demandLetters DemandLetter[]
+  serviceProviderAssignments ServiceProviderAssignment[]
 }
 
 model Tenant {
@@ -713,10 +719,26 @@ model ServiceProvider {
   updatedAt       DateTime        @updatedAt
   property        Property        @relation(fields: [propertyId], references: [id])
 
-  // NEW: Attachments relation
   attachments ServiceProviderAttachment[]
-  users             User[]                      @relation("ServiceProviderUser")
-  propertyLinks     ServiceProviderProperty[]
+  users       User[]                    @relation("ServiceProviderUser")
+  propertyLinks ServiceProviderProperty[]
+
+  // ---- NEW FIELDS (nullable / defaulted — backward compatible) ----
+  categoryId    String?
+  isActive      Boolean @default(true)
+  notes         String?
+  serviceRegion String?                          // "Nairobi-West", "Coast", ...
+
+  // ---- NEW RELATIONS ----
+  category    ServiceCategory?            @relation(fields: [categoryId], references: [id])
+  staff       ServiceProviderStaff[]
+  assignments ServiceProviderAssignment[]
+  activities  ServiceProviderActivityLog[]
+
+  // ---- NEW INDEXES ----
+  @@index([categoryId])
+  @@index([isActive])
+  @@index([serviceRegion])
 }
 
 model ServiceProviderProperty {
@@ -733,6 +755,245 @@ model ServiceProviderProperty {
   @@unique([serviceProviderId, propertyId])
   @@index([serviceProviderId, isActive])
   @@index([propertyId, isActive])
+}
+
+
+// ============================================================
+// SERVICE PROVIDER ENHANCEMENTS — NEW MODELS
+// ============================================================
+
+// ---------- 1. Categories (admin-managed) ----------
+
+model ServiceCategory {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  code        String   @unique          // "SECURITY", "CLEANING", "ELECTRICAL", ...
+  description String?
+  color       String?
+  icon        String?
+  isSystem    Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  providers           ServiceProvider[]
+  defaultCapabilities ServiceCategoryCapability[]
+  roles               ServiceProviderRole[]
+
+  @@index([isActive])
+  @@index([isSystem])
+}
+
+// ---------- 2. Capability catalog ----------
+
+model ServiceCapability {
+  id          String   @id @default(uuid())
+  code        String   @unique          // "MANAGE_VISITORS", "RECEIVE_MAINTENANCE_TASKS", ...
+  name        String
+  description String?
+  category    String                    // VISITOR | TENANT | MAINTENANCE | REPORTING | OPERATIONS | ACCESS
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  categoryGrants   ServiceCategoryCapability[]
+  roleGrants       ServiceProviderRoleCapability[]
+  assignmentGrants ServiceProviderAssignmentCapability[]
+
+  @@index([code])
+  @@index([category])
+}
+
+model ServiceCategoryCapability {
+  id           String   @id @default(uuid())
+  categoryId   String
+  capabilityId String
+  grantedAt    DateTime @default(now())
+
+  category   ServiceCategory   @relation(fields: [categoryId],   references: [id], onDelete: Cascade)
+  capability ServiceCapability @relation(fields: [capabilityId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, capabilityId])
+  @@index([categoryId])
+  @@index([capabilityId])
+}
+
+// ---------- 3. Provider roles (per category) ----------
+
+model ServiceProviderRole {
+  id          String   @id @default(uuid())
+  categoryId  String
+  name        String                    // "Guard", "Supervisor", "Cleaner", "Electrician"
+  description String?
+  isDefault   Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  category     ServiceCategory                @relation(fields: [categoryId], references: [id])
+  capabilities ServiceProviderRoleCapability[]
+  staff        ServiceProviderStaff[]
+  assignments  ServiceProviderAssignment[]
+
+  @@unique([categoryId, name])
+  @@index([categoryId])
+  @@index([isActive])
+}
+
+model ServiceProviderRoleCapability {
+  id           String   @id @default(uuid())
+  roleId       String
+  capabilityId String
+  grantedAt    DateTime @default(now())
+
+  role       ServiceProviderRole @relation(fields: [roleId],       references: [id], onDelete: Cascade)
+  capability ServiceCapability   @relation(fields: [capabilityId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, capabilityId])
+  @@index([roleId])
+  @@index([capabilityId])
+}
+
+// ---------- 4. Provider ↔ Portal staff ----------
+
+model ServiceProviderStaff {
+  id         String    @id @default(uuid())
+  providerId String
+  userId     String
+  roleId     String
+  jobTitle   String?
+  isActive   Boolean   @default(true)
+  hiredAt    DateTime  @default(now())
+  endedAt    DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  provider ServiceProvider     @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  user     User                @relation("StaffProviderUser", fields: [userId], references: [id], onDelete: Cascade)
+  role     ServiceProviderRole @relation(fields: [roleId],     references: [id])
+
+  assignments ServiceProviderStaffAssignment[]
+
+  @@unique([providerId, userId])
+  @@index([providerId, isActive])
+  @@index([userId])
+  @@index([roleId])
+}
+
+// ---------- 5. Assignments (jurisdiction + lifecycle + per-area pricing) ----------
+
+model ServiceProviderAssignment {
+  id               String                   @id @default(uuid())
+  providerId       String
+  propertyId       String
+  unitId           String?
+  jurisdictionType ServiceJurisdictionType  @default(PROPERTY)
+  zoneLabel        String?
+  roleId           String?
+  status           ServiceAssignmentStatus  @default(ACTIVE)
+  startDate        DateTime                 @default(now())
+  endDate          DateTime?
+  assignedById     String?
+  notes            String?
+
+  // Per-area pricing overrides (fallback to ServiceProvider.chargeAmount)
+  chargeAmountOverride    Float?
+  chargeFrequencyOverride ChargeFrequency?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  provider   ServiceProvider      @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  property   Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  unit       Unit?                @relation(fields: [unitId],     references: [id], onDelete: SetNull)
+  role       ServiceProviderRole? @relation(fields: [roleId],     references: [id])
+  assignedBy User?                @relation("ServiceAssignmentsMade", fields: [assignedById], references: [id])
+
+  capabilityOverrides ServiceProviderAssignmentCapability[]
+  activities          ServiceProviderActivityLog[]
+  staffAssignments    ServiceProviderStaffAssignment[]
+
+  @@unique([providerId, propertyId, jurisdictionType, unitId, zoneLabel, startDate], name: "unique_assignment_scope")
+  @@index([providerId, status])
+  @@index([propertyId, status])
+  @@index([unitId])
+  @@index([jurisdictionType])
+  @@index([startDate, endDate])
+}
+
+model ServiceProviderAssignmentCapability {
+  id           String   @id @default(uuid())
+  assignmentId String
+  capabilityId String
+  grant        Boolean  @default(true)   // true = grant, false = explicit deny
+  grantedById  String?
+  grantedAt    DateTime @default(now())
+  reason       String?
+
+  assignment ServiceProviderAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  capability ServiceCapability         @relation(fields: [capabilityId], references: [id], onDelete: Cascade)
+
+  @@unique([assignmentId, capabilityId])
+  @@index([assignmentId])
+  @@index([capabilityId])
+}
+
+// ---------- 6. Per-staff assignment scoping ----------
+
+model ServiceProviderStaffAssignment {
+  id           String   @id @default(uuid())
+  staffId      String
+  assignmentId String
+  createdAt    DateTime @default(now())
+
+  staff      ServiceProviderStaff      @relation(fields: [staffId],      references: [id], onDelete: Cascade)
+  assignment ServiceProviderAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, assignmentId])
+  @@index([staffId])
+  @@index([assignmentId])
+}
+
+// ---------- 7. Optional reusable named jurisdictions ----------
+
+model ServiceJurisdiction {
+  id          String                   @id @default(uuid())
+  propertyId  String
+  name        String                   // "Block A", "Main Gate", "Floor 3"
+  type        ServiceJurisdictionType
+  description String?
+  isActive    Boolean                  @default(true)
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, name])
+  @@index([propertyId, isActive])
+}
+
+// ---------- 8. Activity / audit log ----------
+
+model ServiceProviderActivityLog {
+  id           String   @id @default(uuid())
+  providerId   String
+  staffId      String?
+  assignmentId String?
+  action       String                   // "VISITOR_REGISTERED", "GARBAGE_COLLECTED", ...
+  targetType   String?
+  targetId     String?
+  metadata     Json?
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  provider   ServiceProvider            @relation(fields: [providerId],   references: [id], onDelete: Cascade)
+  assignment ServiceProviderAssignment? @relation(fields: [assignmentId], references: [id], onDelete: SetNull)
+
+  @@index([providerId, createdAt])
+  @@index([action])
+  @@index([assignmentId])
+  @@index([targetType, targetId])
+  @@index([createdAt])
 }
 
 model Bill {
@@ -1395,4 +1656,22 @@ enum PaymentMethod {
   BANK_TRANSFER
   MPESA
   CHEQUE
+}
+
+
+// SERVICE PROVIDER ENHANCEMENTS — ENUMS
+enum ServiceJurisdictionType {
+  PROPERTY
+  BUILDING
+  FLOOR
+  UNIT
+  COMMON_AREA
+  OPERATIONAL_ZONE
+}
+
+enum ServiceAssignmentStatus {
+  ACTIVE
+  SUSPENDED
+  ENDED
+  CANCELLED
 }

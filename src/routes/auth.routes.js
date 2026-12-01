@@ -15,6 +15,7 @@ import {
   invitePortalUser,
   acceptInvitation,
   resendInvitation,
+  getPortalUserByProfile,
   suspendPortalUser,
   reactivatePortalUser,
   requestPasswordReset,
@@ -73,6 +74,12 @@ router.post(
   protect,
   authorize('ADMIN', 'MANAGER'),
   resendInvitation
+);
+router.get(
+  '/users/by-profile/:role/:profileId',
+  protect,
+  authorize('ADMIN', 'MANAGER'),
+  getPortalUserByProfile
 );
 
 router.post(

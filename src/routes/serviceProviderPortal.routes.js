@@ -6,6 +6,9 @@ import { uploadSingle } from '../middleware/uploadMiddleware.js';
 import {
   getProfile,
   getProperties,
+  getMyAssignments,   // NEW — ServiceProviderAssignment
+  createActivity,    // NEW — ServiceProviderActivityLog
+  listActivity,      // NEW — ServiceProviderActivityLog
   getAttachments,
   uploadAttachment,
   updateAttachment,
@@ -31,6 +34,13 @@ router.use(protect, authorize('SERVICE_PROVIDER'), requireServiceProviderScope);
 
 router.get('/profile', getProfile);
 router.get('/properties', getProperties);
+
+// Assignments (new)
+router.get('/assignments', getMyAssignments);
+
+// Activity log (new)
+router.post('/activities', createActivity);
+router.get('/activities', listActivity);
 
 // Attachments
 router.get('/attachments', getAttachments);
