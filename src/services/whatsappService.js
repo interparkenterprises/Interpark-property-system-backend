@@ -7,7 +7,7 @@ import { buildBillInvoiceHtml } from "./pdf/billInvoicePdf.js";
 import { buildBillReportHtml, buildBillReportFooterTemplate } from "./pdf/billReportPdf.js";
 import { buildComprehensiveReportHtml, buildComprehensiveReportFooterTemplate } from "./pdf/comprehensiveReportPdf.js";
 import { buildDemandLetterHtml, buildDemandLetterFooterTemplate } from "./pdf/demandLetterPdf.js";
-import { buildAllPaymentReportsHtml, buildAllPaymentReportsFooterTemplate } from "./pdf/allPaymentReportsPdf.js";
+import { buildAllPaymentReportsHtml, buildAllPaymentReportsFooterTemplate, prepareTenantPaymentReport } from "./pdf/allPaymentReportsPdf.js";
 import crypto from 'crypto';
 import { Readable } from 'stream';
 import permissionService from './permissionService.js';
@@ -280,7 +280,7 @@ export async function sendDocumentViaWhatsApp(options) {
 // FETCHERS
 // ======================================================
 
-async function fetchTenantWithPaymentReports(tenantId) {
+async function fetchTenantWithPaymentReports(tenantId, { allowEmpty = false } = {}) {
   if (!tenantId) throw new Error("tenantId is required");
 
   const tenant = await prisma.tenant.findUnique({
@@ -296,7 +296,7 @@ async function fetchTenantWithPaymentReports(tenantId) {
   if (!tenant) throw new Error("Tenant not found");
 
   const paymentReports = tenant.paymentReports || [];
-  if (paymentReports.length === 0) {
+  if (!allowEmpty && paymentReports.length === 0) {
     throw new Error("This tenant has no payment reports");
   }
 
@@ -474,6 +474,13 @@ export async function sendComprehensiveReportViaWhatsApp({ tenantId, customMessa
 // ======================================================
 // ALL PAYMENT REPORTS
 // ======================================================
+
+export async function loadPreparedTenantPaymentReport(tenantId, propertyId) {
+  const { tenant, paymentReports } = await fetchTenantWithPaymentReports(tenantId, { allowEmpty: true });
+  // Do not return a snapshot if the tenant moved after authorization.
+  if (tenant.unit?.propertyId !== propertyId || paymentReports.length === 0) return null;
+  return prepareTenantPaymentReport(tenant, paymentReports);
+}
 
 export async function generatePaymentReportsPdfBuffer(tenant, paymentReports) {
   const html = buildAllPaymentReportsHtml(tenant, paymentReports);

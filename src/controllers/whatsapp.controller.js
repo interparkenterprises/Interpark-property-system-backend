@@ -1,6 +1,7 @@
 import {
   sendDocumentViaWhatsApp,
   downloadAllPaymentReportsBuffer,
+  loadPreparedTenantPaymentReport,
   sendBulkDocuments,
   sendAllPaymentReportsViaWhatsApp,
   getDocumentSendStatus,
@@ -167,6 +168,55 @@ export async function sendDocument(req, res, next) {
 // PAYMENT REPORT DOWNLOADS / SENDS
 // ======================================================
 
+async function canDownloadPreparedPaymentReport(user, propertyId) {
+  if (!propertyId) return false;
+  if (user.role === 'ADMIN' || user.role === 'MANAGER') {
+    return permissionService.canDownloadReportForProperty(user.id, user.role, propertyId, 'downloadReport');
+  }
+  if (user.role !== 'USER') return false;
+
+  // The legacy permission check can fall back to roles from another property
+  // and cache expired assignments. Resolve both grants fresh for JSON.
+  const active = { isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] };
+  const permission = 'DOWNLOAD_PAYMENT_REPORT';
+  const direct = await prisma.propertyAccess.findFirst({
+    where: { ...active, userId: user.id, propertyId },
+    select: { roleId: true, canView: true, customPermissions: true },
+  });
+  if (direct?.customPermissions?.[permission] === true) return true;
+
+  const scopedRoles = [{ role: { propertyAccess: { some: { propertyId, isActive: true } } } }];
+  if (direct?.canView && direct.roleId) scopedRoles.push({ roleId: direct.roleId });
+  const scope = direct?.canView && !direct.roleId ? {} : { AND: [{ OR: scopedRoles }] };
+  const assignment = await prisma.userRoleAssignment.findFirst({
+    where: {
+      ...active,
+      userId: user.id,
+      ...scope,
+      role: { permissions: { some: { permission: { code: permission } } } },
+    },
+    select: { id: true },
+  });
+  return Boolean(assignment);
+}
+
+async function downloadPreparedPaymentReport(req, res, tenantId) {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const resolved = await getTenantPropertyId(tenantId);
+  if (!resolved) {
+    return res.status(404).json({ success: false, message: 'Tenant not found' });
+  }
+  if (!await canDownloadPreparedPaymentReport(req.user, resolved.propertyId)) {
+    return res.status(403).json({ success: false, message: 'You do not have permission to download payment reports for this property' });
+  }
+
+  const data = await loadPreparedTenantPaymentReport(tenantId, resolved.propertyId);
+  if (!data) {
+    return res.status(404).json({ success: false, message: 'No payment report is available for this tenant and property' });
+  }
+  return res.json({ success: true, data });
+}
+
 /**
  * Download the combined payment reports PDF directly (no WhatsApp)
  * GET /api/whatsapp/payment-reports/:tenantId/download
@@ -177,6 +227,10 @@ export async function downloadAllPaymentReports(req, res, next) {
     const { tenantId } = req.params;
     if (!tenantId) {
       return res.status(400).json({ success: false, message: 'tenantId is required' });
+    }
+
+    if (req.query?.format === 'json') {
+      return await downloadPreparedPaymentReport(req, res, tenantId);
     }
 
     const ok = await assertCanDownloadForTenant(
