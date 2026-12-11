@@ -17,6 +17,7 @@ import {
 
 import prisma from '../lib/prisma.js';
 import permissionService from '../services/permissionService.js';
+import { hasPreparedDocumentPermissions } from '../services/preparedDocumentAccess.js';
 
 // ======================================================
 // SHARED HELPERS
@@ -175,29 +176,7 @@ async function canDownloadPreparedPaymentReport(user, propertyId) {
   }
   if (user.role !== 'USER') return false;
 
-  // The legacy permission check can fall back to roles from another property
-  // and cache expired assignments. Resolve both grants fresh for JSON.
-  const active = { isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] };
-  const permission = 'DOWNLOAD_PAYMENT_REPORT';
-  const direct = await prisma.propertyAccess.findFirst({
-    where: { ...active, userId: user.id, propertyId },
-    select: { roleId: true, canView: true, customPermissions: true },
-  });
-  if (direct?.customPermissions?.[permission] === true) return true;
-
-  const scopedRoles = [{ role: { propertyAccess: { some: { propertyId, isActive: true } } } }];
-  if (direct?.canView && direct.roleId) scopedRoles.push({ roleId: direct.roleId });
-  const scope = direct?.canView && !direct.roleId ? {} : { AND: [{ OR: scopedRoles }] };
-  const assignment = await prisma.userRoleAssignment.findFirst({
-    where: {
-      ...active,
-      userId: user.id,
-      ...scope,
-      role: { permissions: { some: { permission: { code: permission } } } },
-    },
-    select: { id: true },
-  });
-  return Boolean(assignment);
+  return hasPreparedDocumentPermissions(user.id, propertyId, ['DOWNLOAD_PAYMENT_REPORT']);
 }
 
 async function downloadPreparedPaymentReport(req, res, tenantId) {

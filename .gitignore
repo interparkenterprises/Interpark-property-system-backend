@@ -5,3 +5,6 @@ node_modules
 /generated/prisma
 
 /src/generated/prisma
+
+# Private receipt issuance snapshots
+/uploads/.receipt-snapshots/
