@@ -1,5 +1,6 @@
 import prisma from '../lib/prisma.js';
 import { uploadToStorage } from '../utils/storage.js';
+import { deleteReceiptSnapshot } from '../utils/receiptSnapshotStorage.js';
 import { generateInvoiceNumber } from '../utils/invoiceHelpers.js';
 import fs from 'fs';
 import path from 'path';
@@ -1795,7 +1796,8 @@ export const deleteInvoice = async (req, res) => {
     };
 
     // Start transaction for comprehensive cleanup
-    await prisma.$transaction(async (tx) => {
+    const receiptSnapshotUrl = await prisma.$transaction(async (tx) => {
+      let deletedReceiptUrl = null;
       // 1. Delete the main invoice PDF
       if (invoice.pdfUrl) {
         try {
@@ -1927,9 +1929,10 @@ export const deleteInvoice = async (req, res) => {
         }
 
         // 2f. Delete payment report
-        await tx.paymentReport.delete({
+        const deletedPaymentReport = await tx.paymentReport.delete({
           where: { id: paymentReport.id }
         });
+        deletedReceiptUrl = deletedPaymentReport.receiptUrl;
 
         result.deletedPaymentReport = {
           id: paymentReport.id,
@@ -1942,7 +1945,16 @@ export const deleteInvoice = async (req, res) => {
       await tx.invoice.delete({
         where: { id }
       });
+      return deletedReceiptUrl;
     });
+
+    if (receiptSnapshotUrl) {
+      try {
+        await deleteReceiptSnapshot(receiptSnapshotUrl);
+      } catch (error) {
+        console.warn('Receipt snapshot could not be removed after invoice deletion:', error.code ?? error.name);
+      }
+    }
 
     res.json({
       success: true,
