@@ -5,7 +5,7 @@ import { generatePDF } from "../utils/pdfGenerator.js";
 import { buildInvoiceHtml } from "./pdf/invoicePdf.js";
 import { buildBillInvoiceHtml } from "./pdf/billInvoicePdf.js";
 import { buildBillReportHtml, buildBillReportFooterTemplate } from "./pdf/billReportPdf.js";
-import { buildComprehensiveReportHtml, buildComprehensiveReportFooterTemplate } from "./pdf/comprehensiveReportPdf.js";
+import { buildComprehensiveReportHtml, buildComprehensiveReportFooterTemplate, prepareComprehensiveReport } from "./pdf/comprehensiveReportPdf.js";
 import { buildDemandLetterHtml, buildDemandLetterFooterTemplate } from "./pdf/demandLetterPdf.js";
 import { buildAllPaymentReportsHtml, buildAllPaymentReportsFooterTemplate, prepareTenantPaymentReport } from "./pdf/allPaymentReportsPdf.js";
 import crypto from 'crypto';
@@ -318,7 +318,7 @@ async function fetchTenantWithBillInvoices(tenantId) {
   return { tenant, billInvoices };
 }
 
-async function fetchTenantComprehensiveData(tenantId) {
+async function fetchTenantComprehensiveData(tenantId, { allowEmpty = false } = {}) {
   if (!tenantId) throw new Error("tenantId is required");
   const tenant = await prisma.tenant.findUnique({
     where: { id: tenantId },
@@ -329,9 +329,11 @@ async function fetchTenantComprehensiveData(tenantId) {
       billInvoices: { include: { bill: true } }
     }
   });
+  if (!tenant && allowEmpty) return null;
   if (!tenant) throw new Error("Tenant not found");
   const { paymentReports = [], invoices = [], billInvoices = [] } = tenant;
   if (paymentReports.length === 0 && invoices.length === 0 && billInvoices.length === 0) {
+    if (allowEmpty) return null;
     throw new Error("This tenant has no records to include in a comprehensive report");
   }
   return { tenant, paymentReports, invoices, billInvoices };
@@ -408,8 +410,14 @@ export async function sendBillReportViaWhatsApp({ tenantId, customMessage, manag
 // COMPREHENSIVE REPORT
 // ======================================================
 
+export async function loadPreparedComprehensiveReport(tenantId, propertyId) {
+  const record = await fetchTenantComprehensiveData(tenantId, { allowEmpty: true });
+  if (!record || record.tenant.unit?.propertyId !== propertyId) return null;
+  return prepareComprehensiveReport(record.tenant, record);
+}
+
 export async function generateComprehensiveReportPdfBuffer(tenant, data) {
-  const html = buildComprehensiveReportHtml(tenant, data);
+  const html = buildComprehensiveReportHtml(prepareComprehensiveReport(tenant, data));
   return generatePDF(html, {
     displayHeaderFooter: true,
     headerTemplate: '<div></div>',

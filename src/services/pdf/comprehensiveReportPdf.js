@@ -28,11 +28,10 @@ const shortDate = (d) => d ? new Date(d).toLocaleDateString("en-KE") : "-";
  * layered on top: letterhead, brand color, stacked KSH cells, and a
  * properly repeating Puppeteer footer.
  */
-export function buildComprehensiveReportHtml(tenant, { paymentReports = [], invoices = [], billInvoices = [] }) {
+export function prepareComprehensiveReport(tenant, { paymentReports = [], invoices = [], billInvoices = [] }, now = new Date()) {
   if (!tenant) throw new Error("Tenant not found");
 
-  const property = tenant.unit?.property || {};
-  const generatedOn = new Date().toLocaleDateString("en-KE", { day: "2-digit", month: "long", year: "numeric" });
+  const generatedOn = now.toLocaleDateString("en-KE", { day: "2-digit", month: "long", year: "numeric" });
 
   // Merge payment reports + invoices into one "Rent Payment History" table,
   // matching the reference report's structure -- each source contributes
@@ -97,11 +96,7 @@ export function buildComprehensiveReportHtml(tenant, { paymentReports = [], invo
     consolidatedArrears += Number(latestReport.arrears ?? 0);
   }
 
-  // NOTE: invoices are NOT folded into this consolidation -- confirmed by
-  // reading the actual frontend source, consolidatePaymentReports() only
-  // ever looks at paymentReports. How invoice totals combine with this for
-  // the Comprehensive Summary's "Rent" row is still being confirmed against
-  // the frontend's overall-combination logic before finalizing this part.
+  // The legacy summary uses payment reports only, even for invoice rows shown above.
   const rentTotals = {
     totalDue: consolidatedTotalDue,
     amountPaid: totalPaidAll,
@@ -146,6 +141,54 @@ export function buildComprehensiveReportHtml(tenant, { paymentReports = [], invo
     balance: rentTotals.arrears + billTotals.balance
   };
 
+  const amount = (value) => Number(value ?? 0);
+  return {
+    schemaVersion: 1,
+    documentType: "comprehensive-tenant-payment-report",
+    currency: "KES",
+    generatedOn,
+    tenant: {
+      id: tenant.id,
+      fullName: tenant.fullName ?? "-",
+      contact: tenant.contact ?? "-",
+      unitNumber: tenant.unit?.unitNo ?? "-",
+      taxPin: tenant.KRAPin ?? "-",
+      monthlyRent: amount(tenant.rent),
+    },
+    propertyId: tenant.unit?.propertyId ?? null,
+    rentRows: rentRows.map(({ period, invoiceNo, issueDate, datePaid, rent, serviceCharge, vat, totalDue, amountPaid, arrears, status }) => ({
+      period,
+      invoiceNo,
+      issueDate: shortDate(issueDate),
+      datePaid: shortDate(datePaid),
+      rent: amount(rent),
+      serviceCharge: serviceCharge ? amount(serviceCharge) : null,
+      vat: vat ? amount(vat) : null,
+      totalDue: amount(totalDue),
+      amountPaid: amount(amountPaid),
+      arrears: amount(arrears),
+      status: status ?? "-",
+    })),
+    billRows: billInvoices.map((b) => ({
+      type: b.billType === "WATER" ? "Water" : b.billType === "ELECTRICITY" ? "Electricity" : b.billType ?? "-",
+      invoiceNo: b.invoiceNumber ?? "-",
+      issueDate: shortDate(b.issueDate),
+      units: amount(b.units).toLocaleString(),
+      rate: amount(b.chargePerUnit),
+      subtotal: amount(b.totalAmount),
+      vat: amount(b.vatAmount),
+      totalDue: amount(b.grandTotal),
+      amountPaid: amount(b.amountPaid),
+      balance: amount(b.balance),
+      status: b.status ?? "-",
+    })),
+    rentTotals,
+    billTotals,
+    overall,
+  };
+}
+
+export function buildComprehensiveReportHtml({ generatedOn, tenant, rentRows, billRows, rentTotals, billTotals, overall }) {
   return `
 <!DOCTYPE html>
 <html>
@@ -198,11 +241,11 @@ table.summary tbody tr:nth-child(odd) { background: #fafbfc; }
     <div class="col">
       <p><span class="label">Name:</span> ${tenant.fullName ?? "-"}</p>
       <p><span class="label">Contact:</span> ${tenant.contact ?? "-"}</p>
-      <p><span class="label">Unit:</span> ${tenant.unit?.unitNo ?? "-"}</p>
+      <p><span class="label">Unit:</span> ${tenant.unitNumber}</p>
     </div>
     <div class="col">
-      <p><span class="label">KRA PIN:</span> ${tenant.KRAPin ?? "-"}</p>
-      <p><span class="label">Monthly Rent:</span> Ksh ${amountOnly(tenant.rent)}</p>
+      <p><span class="label">KRA PIN:</span> ${tenant.taxPin}</p>
+      <p><span class="label">Monthly Rent:</span> Ksh ${amountOnly(tenant.monthlyRent)}</p>
     </div>
   </div>
 </div>
@@ -220,11 +263,11 @@ ${rentRows.map(r => `
 <tr>
   <td>${r.period}</td>
   <td>${r.invoiceNo}</td>
-  <td>${shortDate(r.issueDate)}</td>
-  <td>${shortDate(r.datePaid)}</td>
+  <td>${r.issueDate}</td>
+  <td>${r.datePaid}</td>
   <td>${currencyCell(r.rent)}</td>
-  <td>${r.serviceCharge ? currencyCell(r.serviceCharge) : "-"}</td>
-  <td>${r.vat ? currencyCell(r.vat) : "-"}</td>
+  <td>${r.serviceCharge !== null ? currencyCell(r.serviceCharge) : "-"}</td>
+  <td>${r.vat !== null ? currencyCell(r.vat) : "-"}</td>
   <td>${currencyCell(r.totalDue)}</td>
   <td>${currencyCell(r.amountPaid, "positive")}</td>
   <td>${currencyCell(r.arrears, r.arrears > 0 ? "warning" : "")}</td>
@@ -234,7 +277,7 @@ ${rentRows.map(r => `
 </table>`}
 
 <div class="section-label bills">Bill Payment History</div>
-${billInvoices.length === 0 ? '<div class="empty-note">No bill invoices on file.</div>' : `
+${billRows.length === 0 ? '<div class="empty-note">No bill invoices on file.</div>' : `
 <table class="history bills">
 <thead>
 <tr>
@@ -242,16 +285,16 @@ ${billInvoices.length === 0 ? '<div class="empty-note">No bill invoices on file.
 </tr>
 </thead>
 <tbody>
-${billInvoices.map(b => `
+${billRows.map(b => `
 <tr>
-  <td>${b.billType === "WATER" ? "Water" : b.billType === "ELECTRICITY" ? "Electricity" : b.billType ?? "-"}</td>
-  <td>${b.invoiceNumber ?? "-"}</td>
-  <td>${shortDate(b.issueDate)}</td>
-  <td>${Number(b.units ?? 0).toLocaleString()}</td>
-  <td>${currencyCell(b.chargePerUnit)}</td>
-  <td>${currencyCell(b.totalAmount)}</td>
-  <td>${currencyCell(b.vatAmount)}</td>
-  <td>${currencyCell(b.grandTotal)}</td>
+  <td>${b.type}</td>
+  <td>${b.invoiceNo}</td>
+  <td>${b.issueDate}</td>
+  <td>${b.units}</td>
+  <td>${currencyCell(b.rate)}</td>
+  <td>${currencyCell(b.subtotal)}</td>
+  <td>${currencyCell(b.vat)}</td>
+  <td>${currencyCell(b.totalDue)}</td>
   <td>${currencyCell(b.amountPaid, "positive")}</td>
   <td>${currencyCell(b.balance, b.balance > 0 ? "warning" : "")}</td>
   <td><span class="status-pill" style="background:${statusColor(b.status)}">${b.status ?? "-"}</span></td>
