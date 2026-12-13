@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 /**
  * Clean notes by removing error messages and returning a generic message if needed
  */
-const cleanNotes = (notes) => {
+export const cleanReceiptNotes = (notes) => {
   if (!notes) return null;
   
   // Check if notes contain error messages
@@ -192,7 +192,7 @@ export async function generateReceiptPDF(data) {
       } = data;
 
       // Clean the notes before using them
-      const cleanNotesText = cleanNotes(notes);
+      const cleanNotesText = cleanReceiptNotes(notes);
 
       // ===========================================
       // RECEIPT TITLE
@@ -543,7 +543,7 @@ export const generateReceiptHTML = (data) => {
   } = data;
 
   // Clean the notes before using them
-  const cleanNotesText = cleanNotes(notes);
+  const cleanNotesText = cleanReceiptNotes(notes);
 
   const formatCurrency = (amount) => {
     return `Ksh ${parseFloat(amount).toLocaleString('en-US', {

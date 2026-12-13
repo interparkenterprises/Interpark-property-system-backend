@@ -2,8 +2,10 @@ import prisma from "../lib/prisma.js";
 import { generatePDF } from '../utils/pdfGenerator.js';
 import { processCommissionForIncome } from '../services/commissionService.js';
 import { generateInvoiceNumber } from '../utils/invoiceHelpers.js';
-import { generateReceiptHTML } from '../utils/receiptTemplate.js';
+import { cleanReceiptNotes, generateReceiptHTML } from '../utils/receiptTemplate.js';
 import { uploadToStorage } from '../utils/storage.js';
+import { createReceiptRevisionFilename, deleteReceiptSnapshot, readReceiptSnapshot, receiptDownloadFilename, writeReceiptSnapshot } from '../utils/receiptSnapshotStorage.js';
+import { hasPreparedDocumentPermissions } from '../services/preparedDocumentAccess.js';
 import { getPolicyMonths, addBillingPeriod, getBaseRent } from '../services/rentCalculation.js';
 import path from 'path';
 import fs from 'fs/promises';
@@ -548,6 +550,53 @@ function calculateCoveredBillingPeriods(overpaymentAmount, billingPeriodTotal) {
   };
 }
 
+function prepareReceiptSnapshot(receiptData, paymentReport, tenant, issuedAt) {
+  return {
+    schemaVersion: 1,
+    documentType: 'payment-receipt',
+    currency: 'KES',
+    paymentReportId: receiptData.paymentReportId,
+    tenantId: tenant.id,
+    propertyId: tenant.unit?.propertyId ?? tenant.unit?.property?.id ?? null,
+    issuedAt,
+    receiptNumber: receiptData.receiptNumber,
+    paymentDate: receiptData.paymentDate,
+    paymentPeriod: receiptData.paymentPeriod ?? null,
+    filenamePeriod: paymentReport.paymentPeriod ?? receiptData.paymentDate,
+    status: paymentReport.status,
+    tenantName: receiptData.tenantName,
+    tenantContact: receiptData.tenantContact ?? null,
+    propertyName: receiptData.propertyName,
+    unitType: receiptData.unitType,
+    unitNo: receiptData.unitNo,
+    paymentPolicy: receiptData.paymentPolicy,
+    paymentMethod: receiptData.paymentMethod,
+    monthlyEquivalent: receiptData.monthlyEquivalent,
+    billedRent: receiptData.billedRent,
+    billedServiceCharge: receiptData.billedServiceCharge,
+    billedVat: receiptData.billedVat,
+    billedTotalDue: receiptData.billedTotalDue,
+    // These are issuance-time report fields, distinct from the receipt's
+    // monthly equivalent and per-invoice remaining balance.
+    totalDue: paymentReport.totalDue,
+    outstandingBalance: paymentReport.arrears,
+    amountReceived: receiptData.amountPaid,
+    creditUsed: receiptData.creditUsed,
+    overpaymentAmount: receiptData.overpaymentAmount,
+    totalAllocated: receiptData.totalAllocated,
+    invoices: receiptData.invoicesPaid.map(invoice => ({
+      reference: invoice.invoiceNumber,
+      paymentPeriod: invoice.paymentPeriod ?? null,
+      monthlyAmount: invoice.monthlyAmount || invoice.previousBalance,
+      amountPaid: invoice.paymentApplied || invoice.amountPaid || 0,
+      remainingBalance: invoice.newBalance,
+      status: invoice.newStatus,
+      fullInvoiceAmount: invoice.fullInvoiceAmount,
+    })),
+    notes: cleanReceiptNotes(receiptData.notes),
+  };
+}
+
 // Helper: Generate and upload receipt PDF
 export async function generateAndUploadReceipt(paymentReport, tenant, invoices, overpaymentAmount = 0, creditUsed = 0) {
   try {
@@ -663,7 +712,8 @@ export async function generateAndUploadReceipt(paymentReport, tenant, invoices, 
     }
 
     // Generate receipt number
-    const receiptNumber = `RCP-${Date.now()}-${paymentReport.id.slice(-6).toUpperCase()}`;
+    const issuedAt = new Date();
+    const receiptNumber = `RCP-${issuedAt.getTime()}-${paymentReport.id.slice(-6).toUpperCase()}`;
 
     // Prepare complete receipt data with corrected monthly amounts
     const receiptData = {
@@ -707,8 +757,15 @@ export async function generateAndUploadReceipt(paymentReport, tenant, invoices, 
     const pdfBuffer = await generatePDF(receiptHTML);
 
     // Upload to storage
-    const receiptFileName = `${receiptNumber}.pdf`;
+    const receiptFileName = createReceiptRevisionFilename(receiptNumber);
     const receiptUrl = await uploadToStorage(pdfBuffer, receiptFileName, 'receipts');
+    try {
+      const snapshot = prepareReceiptSnapshot(receiptData, paymentReport, tenant, issuedAt);
+      await writeReceiptSnapshot(receiptUrl, snapshot);
+    } catch (error) {
+      // A private snapshot failure must not invalidate the already issued PDF.
+      console.warn('Receipt snapshot could not be saved:', receiptNumber, error.code ?? error.name);
+    }
     
     return {
       receiptUrl,
@@ -4968,6 +5025,8 @@ export const downloadPaymentReceipt = async (req, res) => {
     const userId = req.user.id;
     const userRole = req.user.role;
     const { id } = req.params;
+    const wantsSnapshot = req.query?.format === 'json';
+    if (wantsSnapshot) res.setHeader('Cache-Control', 'private, no-store');
 
     const paymentReport = await prisma.paymentReport.findUnique({
       where: { id },
@@ -4989,6 +5048,10 @@ export const downloadPaymentReceipt = async (req, res) => {
         success: false,
         message: 'Payment report not found'
       });
+    }
+
+    if (wantsSnapshot && req.query.tenantId !== undefined && req.query.tenantId !== paymentReport.tenantId) {
+      return res.status(404).json({ success: false, message: 'Receipt not found for the selected tenant' });
     }
 
     const propertyId = paymentReport.tenant?.unit?.propertyId;
@@ -5016,6 +5079,11 @@ export const downloadPaymentReceipt = async (req, res) => {
       }
     }
 
+    if (wantsSnapshot && (!propertyId || (userRole === 'USER' &&
+      !await hasPreparedDocumentPermissions(userId, propertyId, ['VIEW_PAYMENT_REPORTS', 'DOWNLOAD_PAYMENT_RECEIPT'])))) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to download receipt data for this property' });
+    }
+
     if (!paymentReport.receiptUrl) {
       return res.status(404).json({
         success: false,
@@ -5035,10 +5103,29 @@ export const downloadPaymentReceipt = async (req, res) => {
       });
     }
 
+    if (wantsSnapshot) {
+      const snapshot = await readReceiptSnapshot(paymentReport.receiptUrl);
+      if (!snapshot) {
+        return res.status(404).json({
+          success: false,
+          code: 'RECEIPT_SNAPSHOT_UNAVAILABLE',
+          message: 'This issued receipt does not have prepared data.',
+        });
+      }
+      if (snapshot.schemaVersion !== 1 || snapshot.documentType !== 'payment-receipt' ||
+          snapshot.paymentReportId !== id || `${snapshot.receiptNumber}.pdf` !== receiptDownloadFilename(fileName)) {
+        throw new Error('Invalid receipt issuance snapshot');
+      }
+      if (snapshot.propertyId !== propertyId || snapshot.tenantId !== paymentReport.tenant.id) {
+        return res.status(403).json({ success: false, message: 'The receipt was issued for a different tenant or property' });
+      }
+      return res.json({ success: true, data: snapshot });
+    }
+
     const fileBuffer = await fs.readFile(filePath);
     
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="receipt-${fileName}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="receipt-${receiptDownloadFilename(fileName)}"`);
     res.send(fileBuffer);
 
   } catch (error) {
@@ -5551,6 +5638,12 @@ export const deletePaymentReport = async (req, res) => {
         where: { id: paymentReport.id }
       });
     });
+
+    try {
+      await deleteReceiptSnapshot(paymentReport.receiptUrl);
+    } catch (error) {
+      console.warn('Receipt snapshot could not be removed after payment deletion:', error.code ?? error.name);
+    }
     
     res.json({
       success: true,

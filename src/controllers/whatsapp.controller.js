@@ -1,6 +1,8 @@
 import {
   sendDocumentViaWhatsApp,
   downloadAllPaymentReportsBuffer,
+  loadPreparedTenantPaymentReport,
+  loadPreparedComprehensiveReport,
   sendBulkDocuments,
   sendAllPaymentReportsViaWhatsApp,
   getDocumentSendStatus,
@@ -16,6 +18,7 @@ import {
 
 import prisma from '../lib/prisma.js';
 import permissionService from '../services/permissionService.js';
+import { hasPreparedDocumentPermissions } from '../services/preparedDocumentAccess.js';
 
 // ======================================================
 // SHARED HELPERS
@@ -167,6 +170,33 @@ export async function sendDocument(req, res, next) {
 // PAYMENT REPORT DOWNLOADS / SENDS
 // ======================================================
 
+async function canDownloadPreparedPaymentReport(user, propertyId) {
+  if (!propertyId) return false;
+  if (user.role === 'ADMIN' || user.role === 'MANAGER') {
+    return permissionService.canDownloadReportForProperty(user.id, user.role, propertyId, 'downloadReport');
+  }
+  if (user.role !== 'USER') return false;
+
+  return hasPreparedDocumentPermissions(user.id, propertyId, ['DOWNLOAD_PAYMENT_REPORT']);
+}
+
+async function downloadPreparedPaymentReport(req, res, tenantId) {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const resolved = await getTenantPropertyId(tenantId);
+  if (!resolved) {
+    return res.status(404).json({ success: false, message: 'Tenant not found' });
+  }
+  if (!await canDownloadPreparedPaymentReport(req.user, resolved.propertyId)) {
+    return res.status(403).json({ success: false, message: 'You do not have permission to download payment reports for this property' });
+  }
+
+  const data = await loadPreparedTenantPaymentReport(tenantId, resolved.propertyId);
+  if (!data) {
+    return res.status(404).json({ success: false, message: 'No payment report is available for this tenant and property' });
+  }
+  return res.json({ success: true, data });
+}
+
 /**
  * Download the combined payment reports PDF directly (no WhatsApp)
  * GET /api/whatsapp/payment-reports/:tenantId/download
@@ -177,6 +207,10 @@ export async function downloadAllPaymentReports(req, res, next) {
     const { tenantId } = req.params;
     if (!tenantId) {
       return res.status(400).json({ success: false, message: 'tenantId is required' });
+    }
+
+    if (req.query?.format === 'json') {
+      return await downloadPreparedPaymentReport(req, res, tenantId);
     }
 
     const ok = await assertCanDownloadForTenant(
@@ -280,14 +314,43 @@ export async function sendBillReport(req, res, next) {
 // COMPREHENSIVE REPORT DOWNLOADS / SENDS
 // ======================================================
 
+async function downloadPreparedComprehensiveReport(req, res, tenantId) {
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!tenantId) return res.status(400).json({ success: false, message: 'tenantId is required' });
+
+  const resolved = await getTenantPropertyId(tenantId);
+  if (!resolved) return res.status(404).json({ success: false, message: 'Tenant not found' });
+
+  const { propertyId } = resolved;
+  const { id, role } = req.user;
+  const allowed = propertyId && (
+    role === 'ADMIN' || role === 'MANAGER'
+      ? await permissionService.canDownloadReportForProperty(id, role, propertyId, 'downloadComprehensiveReport')
+      : role === 'USER' && await hasPreparedDocumentPermissions(id, propertyId, ['DOWNLOAD_COMPREHENSIVE_REPORT'])
+  );
+  if (!allowed) {
+    return res.status(403).json({ success: false, message: 'You do not have permission to download comprehensive reports for this property' });
+  }
+
+  const data = await loadPreparedComprehensiveReport(tenantId, propertyId);
+  if (!data) {
+    return res.status(404).json({ success: false, message: 'No comprehensive report is available for this tenant and property' });
+  }
+  return res.json({ success: true, data });
+}
+
 /**
- * Download comprehensive report PDF
+ * Download the legacy PDF or prepared JSON (format=json).
  * GET /api/whatsapp/comprehensive-report/:tenantId/download
  * Requires: DOWNLOAD_COMPREHENSIVE_REPORT
  */
 export async function downloadComprehensiveReport(req, res, next) {
   try {
     const { tenantId } = req.params;
+
+    if (req.query?.format === 'json') {
+      return await downloadPreparedComprehensiveReport(req, res, tenantId);
+    }
 
     const ok = await assertCanDownloadForTenant(
       req, res, tenantId, 'downloadComprehensiveReport', 'comprehensive reports'

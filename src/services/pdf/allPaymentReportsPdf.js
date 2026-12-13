@@ -205,7 +205,27 @@ const formatPaymentPeriodLabel = (startDate, paymentPolicy) => {
   return `${startMonth} ${startYear} - ${endMonth} ${endYear}`;
 };
 
-export function buildAllPaymentReportsHtml(tenant, paymentReports) {
+/**
+ * @typedef {object} PreparedPaymentReportRow
+ * @property {string} periodLabel
+ * @property {Date | null} datePaid
+ * @property {string | null} invoiceReference
+ * @property {Date | null} invoiceDate
+ * @property {number} rent
+ * @property {number | null} serviceCharge
+ * @property {number | null} vat
+ * @property {number} totalDue
+ * @property {number | null} actualAmountPaid Recorded transaction field.
+ * @property {number} displayPaid Legacy document presentation for this row.
+ * @property {number} arrears
+ * @property {string | null} status
+ */
+
+/**
+ * Prepare the legacy document values once for HTML and JSON. Date objects serialize
+ * to ISO UTC for the JSON representation. The HTML keeps its existing date format.
+ */
+export function prepareTenantPaymentReport(tenant, paymentReports) {
   if (!tenant) {
     throw new Error("Tenant not found");
   }
@@ -304,7 +324,115 @@ export function buildAllPaymentReportsHtml(tenant, paymentReports) {
     arrears: totalArrears,
   };
 
-  const generatedOn = new Date().toLocaleDateString("en-KE", {
+  const generatedAt = new Date().toISOString();
+
+  /** @type {PreparedPaymentReportRow[]} */
+  const rows = sorted.map((r) => {
+    const invoice = (r.invoices && r.invoices[0]) || null;
+
+    // Prefer the linked invoice's policy, then the tenant's, then MONTHLY
+    const reportPolicy =
+      (invoice && invoice.paymentPolicy) ||
+      tenant.paymentPolicy ||
+      "MONTHLY";
+
+    // ---------------------------------------------------------------
+    // Derive the period label from the GROUP KEY (which is timezone-
+    // safe) rather than from the individual row's raw paymentPeriod.
+    // The invoice's own period string is preferred when present, since
+    // it was written by the business at invoice time.
+    // ---------------------------------------------------------------
+    const groupKey = reportGroupKey(r);
+    let periodLabel;
+    if (invoice && invoice.paymentPeriod) {
+      periodLabel = invoice.paymentPeriod;
+    } else if (/^\d{4}-\d{2}$/.test(groupKey)) {
+      const [gy, gm] = groupKey.split("-").map(Number);
+      periodLabel = formatPaymentPeriodLabel(
+        new Date(Date.UTC(gy, gm - 1, 1)),
+        reportPolicy
+      );
+    } else {
+      const safeStart = toUtcMonthStart(r.paymentPeriod);
+      periodLabel = formatPaymentPeriodLabel(safeStart, reportPolicy);
+    }
+
+    // ---------------------------------------------------------------
+    // Determine the Paid / Arrears for THIS row.
+    //
+    // Rule:
+    //   - PREPAID reports are fully covered. Show totalDue as Paid,
+    //     and 0 as Arrears (they don't owe anything for this period).
+    //   - PAID reports with no siblings (single report for the period)
+    //     are fully settled. Show totalDue as Paid, 0 Arrears.
+    //   - PAID reports with siblings (multiple reports in the same
+    //     period) show transactional amountPaid and their stored
+    //     arrears snapshot, so the payment trail is visible.
+    //   - PARTIAL / UNPAID reports show transactional amountPaid
+    //     and the stored arrears / live balance.
+    // ---------------------------------------------------------------
+    const groupReports = groups.get(groupKey) || [r];
+    const hasSiblings = groupReports.length > 1;
+
+    let paidCellValue;
+    let arrearsCellValue;
+
+    if (r.status === "PREPAID" || r.status === "CREDIT") {
+      paidCellValue = Number(r.totalDue ?? 0);
+      arrearsCellValue = 0;
+    } else if (r.status === "PAID" && !hasSiblings) {
+      paidCellValue = Number(r.totalDue ?? 0);
+      arrearsCellValue = 0;
+    } else if (r.status === "PAID" && hasSiblings) {
+      paidCellValue = Number(r.amountPaid ?? 0);
+      arrearsCellValue = Number(r.arrears ?? 0);
+    } else {
+      paidCellValue = Number(r.amountPaid ?? 0);
+      arrearsCellValue = Number(r.arrears ?? 0);
+    }
+
+    return {
+      periodLabel,
+      datePaid: r.datePaid ? new Date(r.datePaid) : null,
+      invoiceReference: invoice?.invoiceNumber ?? null,
+      invoiceDate: invoice?.issueDate ? new Date(invoice.issueDate) : null,
+      rent: Number(r.rent ?? 0),
+      serviceCharge: r.serviceCharge ? Number(r.serviceCharge) : null,
+      vat: r.vat ? Number(r.vat) : null,
+      totalDue: Number(r.totalDue ?? 0),
+      actualAmountPaid: r.amountPaid == null ? null : Number(r.amountPaid),
+      displayPaid: paidCellValue,
+      arrears: arrearsCellValue,
+      status: r.status ?? null,
+    };
+  });
+
+  return {
+    schemaVersion: 1,
+    documentType: "tenant-payment-report",
+    currency: "KES",
+    tenant: {
+      id: tenant.id,
+      fullName: tenant.fullName ?? null,
+      contact: tenant.contact ?? null,
+      unitNumber: tenant.unit?.unitNo ?? null,
+      rent: Number(tenant.rent ?? 0),
+      kraPin: tenant.KRAPin ?? null,
+    },
+    property: {
+      id: tenant.unit?.propertyId ?? property.id ?? null,
+      name: property.name ?? null,
+    },
+    generatedAt,
+    rows,
+    totals,
+  };
+}
+
+export function buildAllPaymentReportsHtml(tenant, paymentReports) {
+  const prepared = prepareTenantPaymentReport(tenant, paymentReports);
+  const { tenant: details, property, generatedAt, rows, totals } = prepared;
+  const generatedOn = new Date(generatedAt).toLocaleDateString("en-KE", {
     day: "2-digit",
     month: "long",
     year: "numeric",
@@ -484,22 +612,22 @@ table.history tfoot td .currency-amount {
 <div class="tenant-box">
   <div class="tenant-grid">
     <div class="col">
-      <p><span class="label">Name:</span> ${tenant.fullName ?? "-"}</p>
-      <p><span class="label">Contact:</span> ${tenant.contact ?? "-"}</p>
-      <p><span class="label">Unit:</span> ${tenant.unit?.unitNo ?? "-"}</p>
+      <p><span class="label">Name:</span> ${details.fullName ?? "-"}</p>
+      <p><span class="label">Contact:</span> ${details.contact ?? "-"}</p>
+      <p><span class="label">Unit:</span> ${details.unitNumber ?? "-"}</p>
     </div>
     <div class="col">
       <p><span class="label">Premise:</span> ${property.name ?? "-"}</p>
       <p><span class="label">Monthly Rent:</span> Ksh ${amountOnly(
-        tenant.rent
+        details.rent
       )}</p>
-      <p><span class="label">KRA PIN:</span> ${tenant.KRAPin ?? "-"}</p>
+      <p><span class="label">KRA PIN:</span> ${details.kraPin ?? "-"}</p>
     </div>
   </div>
 </div>
 
-<div class="section-label">Payment History (${sorted.length} report${
-    sorted.length > 1 ? "s" : ""
+<div class="section-label">Payment History (${rows.length} report${
+    rows.length > 1 ? "s" : ""
   })</div>
 <table class="history">
 <thead>
@@ -518,97 +646,24 @@ table.history tfoot td .currency-amount {
 </tr>
 </thead>
 <tbody>
-${sorted
-  .map((r) => {
-    const invoice = (r.invoices && r.invoices[0]) || null;
-
-    // Prefer the linked invoice's policy, then the tenant's, then MONTHLY
-    const reportPolicy =
-      (invoice && invoice.paymentPolicy) ||
-      tenant.paymentPolicy ||
-      "MONTHLY";
-
-    // ---------------------------------------------------------------
-    // Derive the period label from the GROUP KEY (which is timezone-
-    // safe) rather than from the individual row's raw paymentPeriod.
-    // The invoice's own period string is preferred when present, since
-    // it was written by the business at invoice time.
-    // ---------------------------------------------------------------
-    const groupKey = reportGroupKey(r);
-    let periodLabel;
-    if (invoice && invoice.paymentPeriod) {
-      periodLabel = invoice.paymentPeriod;
-    } else if (/^\d{4}-\d{2}$/.test(groupKey)) {
-      const [gy, gm] = groupKey.split("-").map(Number);
-      periodLabel = formatPaymentPeriodLabel(
-        new Date(Date.UTC(gy, gm - 1, 1)),
-        reportPolicy
-      );
-    } else {
-      const safeStart = toUtcMonthStart(r.paymentPeriod);
-      periodLabel = formatPaymentPeriodLabel(safeStart, reportPolicy);
-    }
-
-    // ---------------------------------------------------------------
-    // Determine the Paid / Arrears for THIS row.
-    //
-    // Rule:
-    //   - PREPAID reports are fully covered. Show totalDue as Paid,
-    //     and 0 as Arrears (they don't owe anything for this period).
-    //   - PAID reports with no siblings (single report for the period)
-    //     are fully settled. Show totalDue as Paid, 0 Arrears.
-    //   - PAID reports with siblings (multiple reports in the same
-    //     period) show transactional amountPaid and their stored
-    //     arrears snapshot, so the payment trail is visible.
-    //   - PARTIAL / UNPAID reports show transactional amountPaid
-    //     and the stored arrears / live balance.
-    // ---------------------------------------------------------------
-    const groupReports = groups.get(groupKey) || [r];
-    const hasSiblings = groupReports.length > 1;
-
-    let paidCellValue;
-    let arrearsCellValue;
-
-    if (r.status === "PREPAID" || r.status === "CREDIT") {
-      paidCellValue = Number(r.totalDue ?? 0);
-      arrearsCellValue = 0;
-    } else if (r.status === "PAID" && !hasSiblings) {
-      paidCellValue = Number(r.totalDue ?? 0);
-      arrearsCellValue = 0;
-    } else if (r.status === "PAID" && hasSiblings) {
-      paidCellValue = Number(r.amountPaid ?? 0);
-      arrearsCellValue = Number(r.arrears ?? 0);
-    } else {
-      paidCellValue = Number(r.amountPaid ?? 0);
-      arrearsCellValue = Number(r.arrears ?? 0);
-    }
-
-    return `
+${rows.map((row) => `
 <tr>
-  <td>${periodLabel}</td>
-  <td>${
-    r.datePaid ? new Date(r.datePaid).toLocaleDateString("en-KE") : "-"
-  }</td>
-  <td>${invoice?.invoiceNumber ?? "-"}</td>
-  <td>${
-    invoice?.issueDate
-      ? new Date(invoice.issueDate).toLocaleDateString("en-KE")
-      : "-"
-  }</td>
-  <td>${currencyCell(r.rent)}</td>
-  <td>${r.serviceCharge ? currencyCell(r.serviceCharge) : "-"}</td>
-  <td>${r.vat ? currencyCell(r.vat) : "-"}</td>
-  <td>${currencyCell(r.totalDue)}</td>
-  <td>${currencyCell(paidCellValue, { emphasis: "positive" })}</td>
-  <td>${currencyCell(arrearsCellValue, {
-    emphasis: arrearsCellValue > 0 ? "warning" : "",
+  <td>${row.periodLabel}</td>
+  <td>${row.datePaid ? row.datePaid.toLocaleDateString("en-KE") : "-"}</td>
+  <td>${row.invoiceReference ?? "-"}</td>
+  <td>${row.invoiceDate ? row.invoiceDate.toLocaleDateString("en-KE") : "-"}</td>
+  <td>${currencyCell(row.rent)}</td>
+  <td>${row.serviceCharge === null ? "-" : currencyCell(row.serviceCharge)}</td>
+  <td>${row.vat === null ? "-" : currencyCell(row.vat)}</td>
+  <td>${currencyCell(row.totalDue)}</td>
+  <td>${currencyCell(row.displayPaid, { emphasis: "positive" })}</td>
+  <td>${currencyCell(row.arrears, {
+    emphasis: row.arrears > 0 ? "warning" : "",
   })}</td>
   <td><span class="status-pill" style="background:${statusColor(
-    r.status
-  )}">${r.status ?? "-"}</span></td>
-</tr>`;
-  })
-  .join("")}
+    row.status
+  )}">${row.status ?? "-"}</span></td>
+</tr>`).join("")}
 </tbody>
 <tfoot>
 <tr>
