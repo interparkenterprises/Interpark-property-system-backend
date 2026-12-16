@@ -4,7 +4,13 @@ import { generateDemandLetterPDF } from '../utils/demandLetterTemplate.js';
 import { uploadDocument } from '../utils/uploadHelper.js';
 import { generateFileName } from '../utils/storage.js';
 import permissionService from "../services/permissionService.js";
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url'; // <-- ADD THIS IMPORT
 
+// <-- ADD THESE TWO LINES to polyfill __dirname for ES Modules
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 // ======================================================
 // PERMISSION HELPER FUNCTIONS
 // ======================================================
@@ -1026,12 +1032,6 @@ export const getDemandLetterById = async (req, res) => {
 // ======================================================
 // DEMAND LETTER DOWNLOAD FUNCTION
 // ======================================================
-
-/**
- * Download demand letter PDF
- * GET /api/demand-letters/:id/download
- * Requires: DOWNLOAD_DEMAND_LETTER permission
- */
 export const downloadDemandLetter = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -1048,57 +1048,62 @@ export const downloadDemandLetter = async (req, res) => {
     });
 
     if (!demandLetter) {
-      return res.status(404).json({
-        success: false,
-        message: 'Demand letter not found'
-      });
+      return res.status(404).json({ success: false, message: 'Demand letter not found' });
     }
 
     if (!demandLetter.documentUrl) {
-      return res.status(404).json({
-        success: false,
-        message: 'Demand letter PDF not generated yet'
-      });
+      return res.status(404).json({ success: false, message: 'Demand letter PDF not generated yet' });
     }
 
     // Check authorization
     if (userRole !== 'ADMIN') {
       const canAccess = await canAccessDemandLetter(userId, userRole, id);
       if (!canAccess) {
-        return res.status(403).json({
-          success: false,
-          message: 'Unauthorized access to this demand letter'
-        });
+        return res.status(403).json({ success: false, message: 'Unauthorized access to this demand letter' });
       }
       
-      const hasDownloadPermission = await permissionService.hasPermission(
-        userId, 
-        'DOWNLOAD_DEMAND_LETTER'
-      );
-      
+      const hasDownloadPermission = await permissionService.hasPermission(userId, 'DOWNLOAD_DEMAND_LETTER');
       if (!hasDownloadPermission && userRole !== 'MANAGER') {
-        return res.status(403).json({
-          success: false,
-          message: 'You do not have permission to download demand letters'
-        });
+        return res.status(403).json({ success: false, message: 'You do not have permission to download demand letters' });
       }
     }
 
-    res.json({
-      success: true,
-      data: {
-        documentUrl: demandLetter.documentUrl,
-        letterNumber: demandLetter.letterNumber
+    // --- ROBUST FILE DOWNLOAD LOGIC ---
+    // 1. Clean the URL (remove leading slashes like "/uploads/..." -> "uploads/...")
+    const cleanDocumentUrl = demandLetter.documentUrl.replace(/^\/+/, '');
+    
+    // 2. Construct the absolute path from the project root
+    const filePath = path.join(process.cwd(), cleanDocumentUrl);
+
+    // 3. Verify the file actually exists on disk
+    if (!fs.existsSync(filePath)) {
+      console.error(`File not found at path: ${filePath}`); // Helpful for debugging
+      return res.status(404).json({ 
+        success: false, 
+        message: 'Demand letter PDF file not found on server storage' 
+      });
+    }
+
+    // 4. Send the file to the client
+    res.download(filePath, `${demandLetter.letterNumber}.pdf`, (err) => {
+      if (err) {
+        console.error('Error sending file:', err);
+        // Prevent crash if headers were already partially sent
+        if (!res.headersSent) {
+          res.status(500).json({ success: false, message: 'Failed to send file' });
+        }
       }
     });
 
   } catch (error) {
     console.error('Error downloading demand letter:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to download demand letter',
-      error: error.message
-    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to download demand letter',
+        error: error.message
+      });
+    }
   }
 };
 
