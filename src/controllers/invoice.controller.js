@@ -295,6 +295,44 @@ async function deleteFromStorage(fileUrl) {
 }
 
 /**
+ * Find an existing invoice for the same tenant + period label.
+ *
+ * We match on the STORED label (`Invoice.paymentPeriod`) because that is
+ * the canonical, UTC-normalized period identity produced by
+ * `buildPaymentPeriodLabel`. This catches exact duplicates (same period
+ * generated twice).
+ *
+ * By default we do NOT filter by status, so CANCELLED invoices still
+ * block regeneration. If you want cancelled invoices to allow
+ * regeneration, uncomment the `status` filter below.
+ */
+async function findDuplicateInvoiceForPeriod({ tenantId, paymentPeriod }) {
+  if (!tenantId || !paymentPeriod) return null;
+
+  return prisma.invoice.findFirst({
+    where: {
+      tenantId,
+      paymentPeriod,
+      // Uncomment if cancelled invoices should NOT block a new generation:
+      // status: { not: 'CANCELLED' },
+    },
+    select: {
+      id: true,
+      invoiceNumber: true,
+      status: true,
+      issueDate: true,
+      dueDate: true,
+      totalDue: true,
+      amountPaid: true,
+      balance: true,
+      paymentPeriod: true,
+      paymentPolicy: true,
+      paymentReportId: true,
+    },
+  });
+}
+
+/**
  * Parse an explicit `paymentPeriod` label (as stored on Invoice) into a Date
  * representing the START of that period. Returns null if unparseable.
  *
@@ -477,11 +515,53 @@ export const generateInvoice = async (req, res) => {
       });
     }
 
+    // ── DUPLICATE-PERIOD GUARD ──
+    // An invoice may only be generated ONCE per tenant + billing period.
+    // The period label is produced with the same builder used for storage,
+    // so the comparison is exact and UTC-safe.
+    //
+    // NOTE: This uses the stored `Invoice.paymentPeriod` label (e.g. "May 2026",
+    // "May 1, 2026 - Jul 31, 2026") as the period identity. It catches both
+    // exact re-submissions and duplicate generations for the same calendar
+    // window under the same policy.
+    const paymentPeriod = buildPaymentPeriodLabel(billingDate, paymentPolicy);
+    const existingInvoice = await findDuplicateInvoiceForPeriod({
+      tenantId,
+      paymentPeriod,
+    });
+
+    if (existingInvoice) {
+      return res.status(409).json({
+        success: false,
+        code: 'INVOICE_DUPLICATE_PERIOD',
+        message:
+          `An invoice already exists for this tenant for the billing period ` +
+          `"${paymentPeriod}". Invoice ${existingInvoice.invoiceNumber} ` +
+          `(status: ${existingInvoice.status}) was issued on ` +
+          `${existingInvoice.issueDate.toISOString().slice(0, 10)}. ` +
+          `Delete or cancel the existing invoice before generating a new one.`,
+        existingInvoice: {
+          id: existingInvoice.id,
+          invoiceNumber: existingInvoice.invoiceNumber,
+          status: existingInvoice.status,
+          issueDate: existingInvoice.issueDate,
+          dueDate: existingInvoice.dueDate,
+          totalDue: existingInvoice.totalDue,
+          amountPaid: existingInvoice.amountPaid,
+          balance: existingInvoice.balance,
+          paymentPeriod: existingInvoice.paymentPeriod,
+          paymentPolicy: existingInvoice.paymentPolicy,
+          paymentReportId: existingInvoice.paymentReportId,
+        },
+        requestedPeriod: billingDate.toISOString(),
+        paymentPeriod,
+      });
+    }
+
     const calculated = calculateInvoiceAmountsFromTenant(tenant, billingDate);
     const amountPaid = roundMoney(paymentReport?.amountPaid || 0);
     const balance = roundMoney(calculated.totalDue - amountPaid);
     const invoiceNumber = await generateInvoiceNumber();
-    const paymentPeriod = buildPaymentPeriodLabel(billingDate, paymentPolicy);
 
     // Withholding tax is not used on invoices — store the caller's notes as-is.
     const effectiveNotes = notes || null;
@@ -493,7 +573,7 @@ export const generateInvoice = async (req, res) => {
         paymentReportId: paymentReportId || null,
         issueDate: new Date(),
         dueDate: dueDate ? new Date(dueDate) : new Date(),
-        paymentPeriod,
+        paymentPeriod,            // computed above, reused here
         rent: calculated.rent,
         serviceCharge: calculated.serviceCharge,
         vat: calculated.vat,
@@ -540,6 +620,17 @@ export const generateInvoice = async (req, res) => {
       message: 'Invoice generated successfully'
     });
   } catch (error) {
+    // Race-condition safety: if a partial unique index on
+    // (tenantId, paymentPeriod) WHERE status <> 'CANCELLED' is added,
+    // concurrent requests can still race past the read-check and hit P2002.
+    if (error.code === 'P2002') {
+      return res.status(409).json({
+        success: false,
+        code: 'INVOICE_DUPLICATE_PERIOD',
+        message: 'An invoice for this tenant and billing period already exists.'
+      });
+    }
+
     console.error('Error generating invoice:', error);
     res.status(500).json({ success: false, message: error.message });
   }
