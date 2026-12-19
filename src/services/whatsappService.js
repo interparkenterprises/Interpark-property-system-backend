@@ -980,7 +980,15 @@ async function generateInvoice(invoice) {
 
 async function generateDemandLetter(demandLetter) {
   try {
-    const html = buildDemandLetterHtml(demandLetter);
+    // UPDATED: Fetch bill invoices for this tenant to include in the PDF breakdown
+    const billInvoices = await prisma.billInvoice.findMany({
+      where: {
+        tenantId: demandLetter.tenantId,
+        status: { in: ['UNPAID', 'PARTIAL', 'OVERDUE'] }
+      }
+    });
+
+    const html = buildDemandLetterHtml({ ...demandLetter, billInvoices });
     const buffer = await generatePDF(html, {
       displayHeaderFooter: true,
       headerTemplate: '<div></div>',

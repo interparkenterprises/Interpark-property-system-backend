@@ -360,7 +360,7 @@ export const generateInvoice = async (req, res) => {
           }
         },
         serviceCharge: true,
-        freezePeriods: true,       // ── NEW: needed for freeze guard ──
+        freezePeriods: true,       // ── needed for freeze guard ──
       }
     });
 
@@ -405,7 +405,7 @@ export const generateInvoice = async (req, res) => {
 
     const requestedBillingDate = billingStartDate
       ? toValidDate(billingStartDate)
-      : dueDate                                  // ← NEW: dueDate is the billing anchor
+      : dueDate                                  // dueDate is the billing anchor
         ? toValidDate(dueDate)
         : paymentReport?.paymentPeriod
           ? toValidDate(paymentReport.paymentPeriod, new Date())
@@ -414,6 +414,38 @@ export const generateInvoice = async (req, res) => {
     //  Anchor the billing date to the tenant's quarterly/annual cycle,
     // so an invoice generated mid-cycle still points at the correct period.
     const billingDate = alignBillingDateToCycle(requestedBillingDate, tenant);
+
+    // ── CURRENT-PERIOD GUARD ──
+    // Invoices may only be generated for the period the tenant is currently in.
+    // `billingDate` is already aligned to the tenant's policy cycle, so we compare
+    // it against the aligned start of "today's" period. This blocks both past and
+    // future billing dates (e.g., a QUARTERLY tenant can only invoice for the
+    // quarter that contains today).
+    const currentPeriodStart = alignBillingDateToCycle(new Date(), tenant);
+
+    // Compare by UTC year+month to avoid time-of-day / timezone drift.
+    const samePeriod =
+      billingDate.getUTCFullYear() === currentPeriodStart.getUTCFullYear() &&
+      billingDate.getUTCMonth() === currentPeriodStart.getUTCMonth();
+
+    if (!samePeriod) {
+      const fmt = (d) =>
+        d.toLocaleDateString('en-US', {
+          month: 'long',
+          year: 'numeric',
+          timeZone: 'UTC'
+        });
+
+      return res.status(400).json({
+        success: false,
+        code: 'INVOICE_PERIOD_NOT_CURRENT',
+        message:
+          `Invoices can only be generated for the current billing period ` +
+          `(${fmt(currentPeriodStart)}). Requested period: ${fmt(billingDate)}.`,
+        requestedPeriod: billingDate.toISOString(),
+        currentPeriod: currentPeriodStart.toISOString()
+      });
+    }
 
     // ── FREEZE GUARD ──
     // Block invoice generation for a billing period that falls inside
@@ -512,6 +544,7 @@ export const generateInvoice = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
 // @desc    Get all invoices for a tenant
 // @route   GET /api/invoices/tenant/:tenantId
 // @access  Private (requires VIEW_INVOICES permission)

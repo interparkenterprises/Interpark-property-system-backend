@@ -1,4 +1,3 @@
-// controllers/demandLetter.controller.js
 import prisma from '../lib/prisma.js';
 import { generateDemandLetterPDF } from '../utils/demandLetterTemplate.js';
 import { uploadDocument } from '../utils/uploadHelper.js';
@@ -6,30 +5,22 @@ import { generateFileName } from '../utils/storage.js';
 import permissionService from "../services/permissionService.js";
 import path from 'path';
 import fs from 'fs';
-import { fileURLToPath } from 'url'; // <-- ADD THIS IMPORT
+import { fileURLToPath } from 'url';
 
-// <-- ADD THESE TWO LINES to polyfill __dirname for ES Modules
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
 // ======================================================
 // PERMISSION HELPER FUNCTIONS
 // ======================================================
-
-// Helper to check if user can access demand letter based on property
 async function canAccessDemandLetter(userId, userRole, demandLetterId) {
-  // ADMIN can access everything
   if (userRole === 'ADMIN') return true;
-  
   const demandLetter = await prisma.demandLetter.findUnique({
     where: { id: demandLetterId },
     select: { propertyId: true }
   });
-  
   if (!demandLetter) return false;
-  
   const propertyId = demandLetter.propertyId;
-  
-  // MANAGER can access properties they own
   if (userRole === 'MANAGER') {
     const property = await prisma.property.findUnique({
       where: { id: propertyId },
@@ -37,15 +28,11 @@ async function canAccessDemandLetter(userId, userRole, demandLetterId) {
     });
     return property?.managerId === userId;
   }
-  
-  // USER role needs explicit permission
   return permissionService.checkPropertyAccess(userId, propertyId, 'canView');
 }
 
-// Helper to check if user can create demand letters for a property
 async function canCreateDemandLetterForProperty(userId, userRole, propertyId) {
   if (userRole === 'ADMIN') return true;
-  
   if (userRole === 'MANAGER') {
     const property = await prisma.property.findUnique({
       where: { id: propertyId },
@@ -53,14 +40,11 @@ async function canCreateDemandLetterForProperty(userId, userRole, propertyId) {
     });
     return property?.managerId === userId;
   }
-  
   return permissionService.hasPermission(userId, 'CREATE_DEMAND_LETTER', propertyId);
 }
 
-// Helper to check if user can view demand letters for a property
 async function canViewDemandLettersForProperty(userId, userRole, propertyId) {
   if (userRole === 'ADMIN') return true;
-  
   if (userRole === 'MANAGER') {
     const property = await prisma.property.findUnique({
       where: { id: propertyId },
@@ -68,27 +52,18 @@ async function canViewDemandLettersForProperty(userId, userRole, propertyId) {
     });
     return property?.managerId === userId;
   }
-  
   return permissionService.hasPermission(userId, 'VIEW_DEMAND_LETTERS', propertyId);
 }
 
 // ======================================================
 // HELPER FUNCTIONS
 // ======================================================
-
-/**
- * Deduplicate invoices to avoid counting balances twice
- * When a PARTIAL invoice and its UNPAID balance invoice both exist for the same payment report,
- * only count the PARTIAL one (which already contains the balance)
- */
 function deduplicateInvoices(invoices) {
   const paymentReportMap = new Map();
   const result = [];
-  
-  // First, separate invoices with and without payment reports
   const invoicesWithReport = [];
   const invoicesWithoutReport = [];
-  
+
   for (const invoice of invoices) {
     if (invoice.paymentReportId) {
       invoicesWithReport.push(invoice);
@@ -96,111 +71,57 @@ function deduplicateInvoices(invoices) {
       invoicesWithoutReport.push(invoice);
     }
   }
-  
-  // Invoices without payment reports (regular invoices) are always included
+
   result.push(...invoicesWithoutReport);
-  
-  // Group invoices by payment report
+
   for (const invoice of invoicesWithReport) {
     if (!paymentReportMap.has(invoice.paymentReportId)) {
       paymentReportMap.set(invoice.paymentReportId, []);
     }
     paymentReportMap.get(invoice.paymentReportId).push(invoice);
   }
-  
-  // Process grouped invoices
+
   for (const [paymentReportId, reportInvoices] of paymentReportMap) {
-    // Sort by creation date to ensure consistency
     reportInvoices.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-    
     const paidInvoices = reportInvoices.filter(i => i.status === 'PAID');
     const partialInvoices = reportInvoices.filter(i => i.status === 'PARTIAL');
     const unpaidInvoices = reportInvoices.filter(i => i.status === 'UNPAID' || i.status === 'OVERDUE');
-    
-    // NEW LOGIC: If there's a PAID invoice for this payment report
+
     if (paidInvoices.length > 0) {
-      // Check if the PAID invoice has a balance of 0
       const fullyPaidInvoice = paidInvoices.find(i => i.balance <= 0);
       if (fullyPaidInvoice) {
-        // If a payment report is fully paid, exclude ALL unpaid invoices for that report
-        console.log(`Deduplication: Payment report ${paymentReportId} is fully PAID. Excluding ${unpaidInvoices.length} unpaid invoice(s)`);
-        console.log(`- Paid invoice: ${fullyPaidInvoice.invoiceNumber} (balance: ${fullyPaidInvoice.balance})`);
-        console.log(`- Excluded unpaid invoices: ${unpaidInvoices.map(i => `${i.invoiceNumber} (balance: ${i.balance})`).join(', ')}`);
-        
-        // Only include the PAID invoice
         result.push(fullyPaidInvoice);
-        continue; // Skip to next payment report
+        continue;
       }
     }
-    
-    // Original logic for partial/unpaid scenarios
+
     if (partialInvoices.length > 0 && unpaidInvoices.length > 0) {
-      // When both exist, include PARTIAL and exclude UNPAID (balance invoices)
       result.push(...partialInvoices);
-      
-      console.log(`Deduplication: Excluded ${unpaidInvoices.length} balance invoice(s) for payment report ${paymentReportId}`);
-      console.log(`- Kept: ${partialInvoices.map(i => `${i.invoiceNumber} (${i.status})`).join(', ')}`);
-      console.log(`- Excluded: ${unpaidInvoices.map(i => `${i.invoiceNumber} (${i.status})`).join(', ')}`);
     } else {
-      // Otherwise include all
       result.push(...reportInvoices);
     }
   }
-  
   return result;
 }
 
-/**
- * Helper function to generate unique letter number
- */
 async function generateLetterNumber() {
   const year = new Date().getFullYear();
   const prefix = `DL-${year}`;
-  
-  // Get the latest letter number for this year
   const latestLetter = await prisma.demandLetter.findFirst({
-    where: {
-      letterNumber: {
-        startsWith: prefix
-      }
-    },
-    orderBy: {
-      letterNumber: 'desc'
-    }
+    where: { letterNumber: { startsWith: prefix } },
+    orderBy: { letterNumber: 'desc' }
   });
-
   if (!latestLetter) {
     return `${prefix}-0001`;
   }
-
-  // Extract the sequence number and increment
   const lastNumber = parseInt(latestLetter.letterNumber.split('-')[2]);
   const newNumber = (lastNumber + 1).toString().padStart(4, '0');
-
   return `${prefix}-${newNumber}`;
-}
-
-/**
- * Format payment policy for display
- */
-function formatPaymentPolicy(policy) {
-  const policies = {
-    'MONTHLY': 'Monthly',
-    'QUARTERLY': 'Quarterly',
-    'ANNUAL': 'Annually'
-  };
-  return policies[policy] || policy;
 }
 
 // ======================================================
 // DEMAND LETTER GENERATION FUNCTIONS
 // ======================================================
-
-/**
- * Generate demand letter for a specific tenant
- * POST /api/demand-letters/generate
- * Requires: CREATE_DEMAND_LETTER permission
- */
 export const generateDemandLetter = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -208,25 +129,45 @@ export const generateDemandLetter = async (req, res) => {
     const {
       tenantId,
       invoiceId,
+      billInvoiceIds, // Optional: specific bill invoices to include
       outstandingAmount,
       rentalPeriod,
       dueDate,
-      demandPeriod = '7 days',
+      demandPeriod = '7 days', // Supports "7 days", "14 days", "21 days", or custom (e.g., "10 days")
       partialPayment,
       partialPaymentDate,
       referenceNumber,
       notes
     } = req.body;
 
-    // Validate required fields
-    if (!tenantId || !outstandingAmount || !rentalPeriod || !dueDate) {
+    if (!tenantId) {
+      return res.status(400).json({ success: false, message: 'tenantId is required' });
+    }
+
+    // 1. Prevent generation if an active demand letter already exists for this tenant
+    // UPDATED: Added 'SETTLED' to the exclusion list as requested
+    const existingDemandLetter = await prisma.demandLetter.findFirst({
+      where: {
+        tenantId,
+        status: { in: ['DRAFT', 'GENERATED', 'SENT', 'ACKNOWLEDGED', 'SETTLED', 'ESCALATED'] }
+      }
+    });
+
+    if (existingDemandLetter) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required fields: tenantId, outstandingAmount, rentalPeriod, dueDate'
+        message: `A demand letter with status '${existingDemandLetter.status}' already exists for this tenant. Please settle or update the existing letter before generating a new one.`
       });
     }
 
-    // Fetch tenant with all related data
+    // Validate demandPeriod format (e.g., "7 days", "14", "21 days", "30 days")
+    if (demandPeriod && !/^\d+\s*days?$/i.test(demandPeriod)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid demandPeriod format. Please use a format like "7 days", "14 days", "21 days", or any custom number of days (e.g., "10 days").'
+      });
+    }
+
     const tenant = await prisma.tenant.findUnique({
       where: { id: tenantId },
       include: {
@@ -243,54 +184,74 @@ export const generateDemandLetter = async (req, res) => {
     });
 
     if (!tenant) {
-      return res.status(404).json({
-        success: false,
-        message: 'Tenant not found'
-      });
+      return res.status(404).json({ success: false, message: 'Tenant not found' });
     }
 
     const propertyId = tenant.unit?.propertyId;
-
-    // CHECK PERMISSION TO CREATE DEMAND LETTER
     if (userRole !== 'ADMIN') {
       const canCreate = await canCreateDemandLetterForProperty(userId, userRole, propertyId);
       if (!canCreate) {
-        return res.status(403).json({
-          success: false,
-          message: 'You do not have permission to create demand letters for this property'
-        });
-      }
-      
-      const hasCreatePermission = await permissionService.hasPermission(
-        userId, 
-        'CREATE_DEMAND_LETTER', 
-        propertyId
-      );
-      
-      if (!hasCreatePermission && userRole !== 'MANAGER') {
-        return res.status(403).json({
-          success: false,
-          message: 'You do not have permission to create demand letters'
-        });
+        return res.status(403).json({ success: false, message: 'You do not have permission to create demand letters for this property' });
       }
     }
 
-    // Fetch invoice if provided
-    let invoice = null;
+    let calculatedOutstanding = 0;
+    let rentInvoice = null;
+    let billInvoices = [];
+
+    // 2. Fetch Rent Invoice if provided
     if (invoiceId) {
-      invoice = await prisma.invoice.findUnique({
-        where: { id: invoiceId }
+      rentInvoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
+      if (rentInvoice) {
+        calculatedOutstanding += rentInvoice.balance;
+      }
+    }
+
+    // 3. Fetch Unpaid/Partial Bill Invoices for this tenant to include in the total
+    if (tenantId) {
+      const billWhere = {
+        tenantId,
+        // Includes UNPAID, PARTIAL, and OVERDUE (as overdue is functionally unpaid)
+        status: { in: ['UNPAID', 'PARTIAL', 'OVERDUE'] } 
+      };
+      
+      if (billInvoiceIds && Array.isArray(billInvoiceIds) && billInvoiceIds.length > 0) {
+        billWhere.id = { in: billInvoiceIds };
+      }
+      
+      billInvoices = await prisma.billInvoice.findMany({ where: billWhere });
+      calculatedOutstanding += billInvoices.reduce((sum, inv) => sum + inv.balance, 0);
+    }
+
+    // Use provided outstandingAmount if it's explicitly given and greater, otherwise use calculated
+    const finalOutstandingAmount = outstandingAmount 
+      ? Math.max(parseFloat(outstandingAmount), calculatedOutstanding) 
+      : calculatedOutstanding;
+
+    if (finalOutstandingAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No outstanding balance found for rent or bills to generate a demand letter.'
       });
     }
 
+    // 4. Format combined references
+    const rentRef = rentInvoice ? rentInvoice.invoiceNumber : '';
+    const billRefs = billInvoices.map(inv => inv.invoiceNumber).join(', ');
+    const combinedRefs = [
+      rentRef ? `Rent: ${rentRef}` : '',
+      billRefs ? `Bills: ${billRefs}` : ''
+    ].filter(Boolean).join(' | ');
+
+    const oldestBill = billInvoices.length > 0 
+      ? billInvoices.reduce((prev, curr) => new Date(prev.dueDate) < new Date(curr.dueDate) ? prev : curr) 
+      : null;
+
+    const letterNumber = await generateLetterNumber();
     const property = tenant.unit.property;
     const landlord = property.landlord;
     const unit = tenant.unit;
 
-    // Generate unique letter number
-    const letterNumber = await generateLetterNumber();
-
-    // Create demand letter record
     const demandLetter = await prisma.demandLetter.create({
       data: {
         letterNumber,
@@ -301,38 +262,37 @@ export const generateDemandLetter = async (req, res) => {
         invoiceId: invoiceId || null,
         generatedById: req.user.id,
         issueDate: new Date(),
-        outstandingAmount: parseFloat(outstandingAmount),
-        rentalPeriod,
-        dueDate: new Date(dueDate),
+        outstandingAmount: finalOutstandingAmount,
+        rentalPeriod: rentalPeriod || (rentInvoice ? rentInvoice.paymentPeriod : 'Outstanding Balance'),
+        dueDate: new Date(dueDate || (rentInvoice ? rentInvoice.dueDate : (oldestBill ? oldestBill.dueDate : new Date()))),
         demandPeriod,
         partialPayment: partialPayment ? parseFloat(partialPayment) : 0,
         partialPaymentDate: partialPaymentDate ? new Date(partialPaymentDate) : null,
         referenceNumber: referenceNumber || letterNumber,
-        previousInvoiceRef: invoice?.invoiceNumber || null,
+        previousInvoiceRef: combinedRefs || referenceNumber,
         paymentPolicy: tenant.paymentPolicy,
         landlordContact: landlord.phone || landlord.email,
         tenantContact: tenant.contact || tenant.email,
         status: 'DRAFT',
-        notes
+        notes: notes || (billInvoices.length > 0 ? `Includes ${billInvoices.length} unpaid/partial bill invoice(s). References: ${combinedRefs}` : undefined)
       }
     });
 
-    // Generate PDF
+    // UPDATED: Pass billInvoices to the PDF builder
     const pdfBuffer = await generateDemandLetterPDF({
-  ...demandLetter,
-  tenant,
-  landlord,
-  property,
-  unit,
-  invoice
-});
+      ...demandLetter,
+      tenant,
+      landlord,
+      property,
+      unit,
+      invoice: rentInvoice,
+      billInvoices 
+    });
 
-    // Generate filename and upload
     const fileName = generateFileName(`demand_letter_${letterNumber}`);
     const filePath = `demand-letters/${fileName}`;
     const uploadResult = await uploadDocument(pdfBuffer, filePath);
 
-    // Update demand letter with document URL and status
     const updatedDemandLetter = await prisma.demandLetter.update({
       where: { id: demandLetter.id },
       data: {
@@ -347,12 +307,7 @@ export const generateDemandLetter = async (req, res) => {
         unit: true,
         invoice: true,
         generatedBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true
-          }
+          select: { id: true, name: true, email: true, role: true }
         }
       }
     });
@@ -362,7 +317,6 @@ export const generateDemandLetter = async (req, res) => {
       message: 'Demand letter generated successfully',
       data: updatedDemandLetter
     });
-
   } catch (error) {
     console.error('Error generating demand letter:', error);
     res.status(500).json({
@@ -372,12 +326,7 @@ export const generateDemandLetter = async (req, res) => {
     });
   }
 };
-
-/**
- * Auto-generate demand letter for tenant with overdue invoices
- * POST /api/demand-letters/auto-generate/:tenantId
- * Requires: AUTO_GENERATE_DEMAND_LETTER permission
- */
+// auto-generate demand letter for a tenant based on their overdue invoices
 export const autoGenerateDemandLetter = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -385,7 +334,7 @@ export const autoGenerateDemandLetter = async (req, res) => {
     const { tenantId } = req.params;
     const { demandPeriod = '7 days', notes } = req.body;
 
-    // Fetch tenant with overdue invoices
+    // Fetch tenant with overdue rent invoices AND bill invoices
     const tenant = await prisma.tenant.findUnique({
       where: { id: tenantId },
       include: {
@@ -399,97 +348,89 @@ export const autoGenerateDemandLetter = async (req, res) => {
           }
         },
         invoices: {
-          where: {
-            status: {
-              in: ['UNPAID', 'OVERDUE', 'PARTIAL']
-            }
-          },
-          orderBy: {
-            dueDate: 'asc'
-          },
-          include: {
-            paymentReport: {
-              select: {
-                id: true
-              }
-            }
-          }
+          where: { status: { in: ['UNPAID', 'PARTIAL', 'OVERDUE'] } },
+          orderBy: { dueDate: 'asc' },
+          include: { paymentReport: { select: { id: true } } }
+        },
+        billInvoices: {
+          where: { status: { in: ['UNPAID', 'PARTIAL', 'OVERDUE'] } },
+          orderBy: { dueDate: 'asc' }
         }
       }
     });
 
     if (!tenant) {
-      return res.status(404).json({
-        success: false,
-        message: 'Tenant not found'
-      });
+      return res.status(404).json({ success: false, message: 'Tenant not found' });
     }
 
     const propertyId = tenant.unit?.propertyId;
-
-    // CHECK PERMISSION FOR AUTO-GENERATE
     if (userRole !== 'ADMIN') {
       const canCreate = await canCreateDemandLetterForProperty(userId, userRole, propertyId);
       if (!canCreate) {
-        return res.status(403).json({
-          success: false,
-          message: 'You do not have permission to auto-generate demand letters for this property'
-        });
-      }
-      
-      const hasAutoGeneratePermission = await permissionService.hasPermission(
-        userId, 
-        'AUTO_GENERATE_DEMAND_LETTER', 
-        propertyId
-      );
-      
-      if (!hasAutoGeneratePermission && userRole !== 'MANAGER') {
-        return res.status(403).json({
-          success: false,
-          message: 'You do not have permission to auto-generate demand letters'
-        });
+        return res.status(403).json({ success: false, message: 'You do not have permission to auto-generate demand letters for this property' });
       }
     }
 
-    if (!tenant.invoices || tenant.invoices.length === 0) {
+    const deduplicatedRentInvoices = deduplicateInvoices(tenant.invoices);
+    const validBillInvoices = tenant.billInvoices;
+
+    const rentOutstanding = deduplicatedRentInvoices.reduce((sum, inv) => sum + inv.balance, 0);
+    const billOutstanding = validBillInvoices.reduce((sum, inv) => sum + inv.balance, 0);
+    const totalOutstanding = rentOutstanding + billOutstanding;
+
+    if (totalOutstanding <= 0) {
       return res.status(400).json({
         success: false,
-        message: 'No overdue invoices found for this tenant'
+        message: 'No outstanding balance found for rent or bills.'
       });
     }
 
-    // Deduplicate invoices to avoid double counting
-    const deduplicatedInvoices = deduplicateInvoices(tenant.invoices);
-    
-    if (deduplicatedInvoices.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'No valid overdue invoices found after deduplication'
-      });
-    }
+    const rentRefs = deduplicatedRentInvoices.map(inv => inv.invoiceNumber).join(', ');
+    const billRefs = validBillInvoices.map(inv => inv.invoiceNumber).join(', ');
+    const combinedRefs = [
+      rentRefs ? `Rent Invoices: ${rentRefs}` : '',
+      billRefs ? `Bill Invoices: ${billRefs}` : ''
+    ].filter(Boolean).join(' | ');
 
-    // Calculate total outstanding amount from deduplicated invoices
-    const outstandingAmount = deduplicatedInvoices.reduce((sum, invoice) => sum + invoice.balance, 0);
+    const oldestRent = deduplicatedRentInvoices[0];
+    const oldestBill = validBillInvoices[0];
 
-    // Get the oldest overdue invoice from deduplicated list
-    const oldestInvoice = deduplicatedInvoices[0];
+    // ============================================================
+    // FIX: DemandLetter.invoiceId is a FK to Invoice.id ONLY.
+    // Never pass a BillInvoice.id here.
+    // ============================================================
+    // Primary FK row MUST be a rent Invoice (or null)
+    const primaryRentInvoice = oldestRent || null;
 
-    // Prepare auto-generation data
+    // For date/period/reference, use the oldest of the two (bill or rent),
+    // but NEVER use a bill invoice's id as the FK.
+    const oldestOverall =
+      oldestBill && (!oldestRent || new Date(oldestBill.dueDate) < new Date(oldestRent.dueDate))
+        ? oldestBill
+        : oldestRent;
+
     const demandLetterData = {
       tenantId,
-      invoiceId: oldestInvoice.id,
-      outstandingAmount,
-      rentalPeriod: oldestInvoice.paymentPeriod,
-      dueDate: oldestInvoice.dueDate,
+      // Only Invoice.id or null — never BillInvoice.id
+      invoiceId: primaryRentInvoice?.id || null,
+      outstandingAmount: totalOutstanding,
+      rentalPeriod:
+        oldestOverall?.paymentPeriod ||   // Invoice.paymentPeriod
+        oldestOverall?.billType ||        // BillInvoice.billType
+        'Outstanding Balance',
+      dueDate: oldestOverall?.dueDate,
       demandPeriod,
-      referenceNumber: oldestInvoice.invoiceNumber,
-      notes: notes || `Auto-generated demand letter for ${deduplicatedInvoices.length} overdue invoice(s) (after deduplication)`
+      referenceNumber:
+        oldestOverall?.invoiceNumber ||       // Invoice.invoiceNumber
+        oldestOverall?.billReferenceNumber,   // BillInvoice.billReferenceNumber
+      previousInvoiceRef: combinedRefs,
+      notes:
+        notes ||
+        `Auto-generated demand letter covering ${deduplicatedRentInvoices.length} rent invoice(s) and ${validBillInvoices.length} bill invoice(s). References: ${combinedRefs}`
     };
 
-    // Use the main generate function
     req.body = demandLetterData;
     return generateDemandLetter(req, res);
-
   } catch (error) {
     console.error('Error auto-generating demand letter:', error);
     res.status(500).json({
@@ -499,7 +440,6 @@ export const autoGenerateDemandLetter = async (req, res) => {
     });
   }
 };
-
 /**
  * Batch generate demand letters for multiple tenants
  * POST /api/demand-letters/batch-generate
@@ -521,10 +461,10 @@ export const batchGenerateDemandLetters = async (req, res) => {
     // CHECK PERMISSION FOR BATCH GENERATE
     if (userRole !== 'ADMIN') {
       const hasBatchPermission = await permissionService.hasPermission(
-        userId, 
+        userId,
         'BATCH_GENERATE_DEMAND_LETTERS'
       );
-      
+
       if (!hasBatchPermission) {
         return res.status(403).json({
           success: false,
@@ -541,44 +481,47 @@ export const batchGenerateDemandLetters = async (req, res) => {
     // Process each tenant
     for (const tenantId of tenantIds) {
       try {
-        // Fetch tenant with overdue invoices
+        // Fetch tenant with overdue rent invoices, bill invoices, and landlord
         const tenant = await prisma.tenant.findUnique({
           where: { id: tenantId },
           include: {
             unit: {
               include: {
-                property: true
+                property: {
+                  include: { landlord: true }   // real landlord for FK
+                }
               }
             },
             invoices: {
-              where: {
-                status: {
-                  in: ['UNPAID', 'OVERDUE', 'PARTIAL']
-                }
-              },
-              orderBy: {
-                dueDate: 'asc'
-              },
-              include: {
-                paymentReport: {
-                  select: {
-                    id: true
-                  }
-                }
-              }
+              where: { status: { in: ['UNPAID', 'OVERDUE', 'PARTIAL'] } },
+              orderBy: { dueDate: 'asc' },
+              include: { paymentReport: { select: { id: true } } }
+            },
+            billInvoices: {
+              where: { status: { in: ['UNPAID', 'OVERDUE', 'PARTIAL'] } },
+              orderBy: { dueDate: 'asc' }
             }
           }
         });
 
         if (!tenant) {
+          results.failed.push({ tenantId, reason: 'Tenant not found' });
+          continue;
+        }
+
+        if (!tenant.unit?.property?.landlord?.id) {
           results.failed.push({
             tenantId,
-            reason: 'Tenant not found'
+            reason: 'Tenant has no property/landlord assigned'
           });
           continue;
         }
 
-        if (!tenant.invoices || tenant.invoices.length === 0) {
+        // Deduplicate rent invoices
+        const deduplicatedRentInvoices = deduplicateInvoices(tenant.invoices || []);
+        const validBillInvoices = tenant.billInvoices || [];
+
+        if (deduplicatedRentInvoices.length === 0 && validBillInvoices.length === 0) {
           results.failed.push({
             tenantId,
             reason: 'No overdue invoices found'
@@ -586,63 +529,108 @@ export const batchGenerateDemandLetters = async (req, res) => {
           continue;
         }
 
-        // Deduplicate invoices
-        const deduplicatedInvoices = deduplicateInvoices(tenant.invoices);
-        
-        if (deduplicatedInvoices.length === 0) {
+        const rentOutstanding = deduplicatedRentInvoices.reduce((sum, inv) => sum + inv.balance, 0);
+        const billOutstanding = validBillInvoices.reduce((sum, inv) => sum + inv.balance, 0);
+        const outstandingAmount = rentOutstanding + billOutstanding;
+
+        if (outstandingAmount <= 0) {
           results.failed.push({
             tenantId,
-            reason: 'No valid overdue invoices found after deduplication'
+            reason: 'No outstanding balance found after deduplication'
           });
           continue;
         }
 
-        // Calculate outstanding amount
-        const outstandingAmount = deduplicatedInvoices.reduce((sum, invoice) => sum + invoice.balance, 0);
-        const oldestInvoice = deduplicatedInvoices[0];
+        // Build combined references
+        const rentRefs = deduplicatedRentInvoices.map(inv => inv.invoiceNumber).join(', ');
+        const billRefs = validBillInvoices.map(inv => inv.invoiceNumber).join(', ');
+        const combinedRefs = [
+          rentRefs ? `Rent Invoices: ${rentRefs}` : '',
+          billRefs ? `Bill Invoices: ${billRefs}` : ''
+        ].filter(Boolean).join(' | ');
 
-        // Generate demand letter data
+        const oldestRent = deduplicatedRentInvoices[0];
+        const oldestBill = validBillInvoices[0];
+
+        // FK-safe: only Invoice.id or null
+        const primaryRentInvoice = oldestRent || null;
+
+        // Use oldest of the two for date/period/reference (never its id as FK)
+        const oldestOverall =
+          oldestBill && (!oldestRent || new Date(oldestBill.dueDate) < new Date(oldestRent.dueDate))
+            ? oldestBill
+            : oldestRent;
+
         const demandLetterData = {
           tenantId,
-          invoiceId: oldestInvoice.id,
+          invoiceId: primaryRentInvoice?.id || null,   // FK-safe
           outstandingAmount,
-          rentalPeriod: oldestInvoice.paymentPeriod,
-          dueDate: oldestInvoice.dueDate,
+          rentalPeriod:
+            oldestOverall?.paymentPeriod ||
+            oldestOverall?.billType ||
+            'Outstanding Balance',
+          dueDate: oldestOverall?.dueDate,
           demandPeriod,
-          referenceNumber: oldestInvoice.invoiceNumber,
-          notes: notes || `Batch generated demand letter for ${deduplicatedInvoices.length} overdue invoice(s) (after deduplication)`
+          referenceNumber:
+            oldestOverall?.invoiceNumber ||
+            oldestOverall?.billReferenceNumber,
+          previousInvoiceRef: combinedRefs,
+          notes:
+            notes ||
+            `Batch generated demand letter covering ${deduplicatedRentInvoices.length} rent invoice(s) and ${validBillInvoices.length} bill invoice(s). References: ${combinedRefs}`
         };
 
-        // Simulate the generation process
-        const demandLetter = await prisma.demandLetter.create({
-          data: {
-            letterNumber: await generateLetterNumber(),
-            tenantId,
-            propertyId: tenant.unit?.propertyId || 'unknown',
-            landlordId: 'unknown',
-            unitId: tenant.unitId || 'unknown',
-            invoiceId: oldestInvoice.id,
-            generatedById: req.user.id,
-            issueDate: new Date(),
-            outstandingAmount,
-            rentalPeriod: oldestInvoice.paymentPeriod,
-            dueDate: oldestInvoice.dueDate,
-            demandPeriod,
-            referenceNumber: oldestInvoice.invoiceNumber,
-            paymentPolicy: tenant.paymentPolicy,
-            status: 'GENERATED',
-            notes: notes || `Batch generated demand letter for ${deduplicatedInvoices.length} overdue invoice(s)`
+        // Delegate to generateDemandLetter so we:
+        //  - resolve real propertyId / landlordId / unitId
+        //  - generate the PDF and set documentUrl
+        //  - reuse the same duplicate-letter guard
+        //  - get a consistent response shape
+        //
+        // We capture the response with a lightweight shim so we can
+        // record the result per tenant without hijacking the HTTP response.
+        let captured = null;
+        const mockRes = {
+          status(code) {
+            this._status = code;
+            return this;
+          },
+          json(payload) {
+            captured = { statusCode: this._status || 200, payload };
+            return this;
           }
-        });
+        };
+
+        const originalBody = req.body;
+        req.body = demandLetterData;
+        try {
+          await generateDemandLetter(req, mockRes);
+        } finally {
+          req.body = originalBody;
+        }
+
+        if (!captured || !captured.payload?.success) {
+          results.failed.push({
+            tenantId,
+            reason:
+              captured?.payload?.message ||
+              'Demand letter generation failed'
+          });
+          continue;
+        }
+
+        const created = captured.payload.data;
 
         results.success.push({
           tenantId,
           tenantName: tenant.fullName,
-          demandLetterId: demandLetter.id,
-          letterNumber: demandLetter.letterNumber,
-          outstandingAmount,
-          invoiceCount: deduplicatedInvoices.length,
-          deduplicationApplied: deduplicatedInvoices.length !== tenant.invoices.length
+          demandLetterId: created.id,
+          letterNumber: created.letterNumber,
+          outstandingAmount: created.outstandingAmount ?? outstandingAmount,
+          invoiceCount: deduplicatedRentInvoices.length + validBillInvoices.length,
+          billInvoiceCount: validBillInvoices.length,
+          rentInvoiceCount: deduplicatedRentInvoices.length,
+          deduplicationApplied: deduplicatedRentInvoices.length !== (tenant.invoices?.length || 0),
+          documentUrl: created.documentUrl || null
         });
 
       } catch (error) {

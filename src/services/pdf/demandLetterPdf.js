@@ -13,29 +13,82 @@ const formatDate = (date) =>
       })
     : "-";
 
-// Standard response window for a demand letter -- a fixed policy, NOT derived
-// from dueDate (dueDate is the ORIGINAL rent due date, an unrelated field).
-const DEFAULT_PAYMENT_DEADLINE_DAYS = 7;
-
-const statusColors = {
-  DRAFT: "#6b7280",
-  GENERATED: "#0d6efd",
-  SENT: "#8b5cf6",
-  ACKNOWLEDGED: "#f59e0b",
-  SETTLED: "#22c55e",
-  ESCALATED: "#ef4444",
+/**
+ * Parses the deadline days from the demandPeriod string.
+ * Supports "7 days", "14 days", "21 days", or any custom number (e.g., "10 days").
+ * Defaults to 7 if not provided or unparseable.
+ */
+const parseDeadlineDays = (periodStr) => {
+  if (!periodStr) return 7;
+  const match = String(periodStr).match(/(\d+)/);
+  return match ? parseInt(match[1], 10) : 7;
 };
 
 /**
- * Formal, landlord-voice demand letter. No generic company letterhead --
- * the header IS the landlord's own information, built directly from data,
- * so the letter reads as genuinely coming from the landlord rather than
- * from a templated system notice.
- *
- * IMPORTANT: this requires `landlord`, `property`, and `unit` to be
- * included directly on the DemandLetter record passed in (not just
- * reachable via tenant.unit.property) -- see the Prisma query in
- * whatsappService.js's "Demand Letter" case and demandLetter.controller.js.
+ * Collects every applicable reference invoice number for the demand letter.
+ * Checks, in order:
+ *   1. demandLetter.referenceInvoices (array of strings or invoice objects)
+ *   2. demandLetter.invoices (array of invoice objects/strings)
+ *   3. demandLetter.previousInvoiceRef (single string)
+ *   4. demandLetter.invoice (single invoice object)
+ * Returns a de-duplicated array of trimmed, non-empty strings.
+ */
+const collectReferenceInvoices = (demandLetter) => {
+  const raw = [];
+
+  const pushValue = (value) => {
+    if (value == null) return;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed) raw.push(trimmed);
+      return;
+    }
+    if (typeof value === "object") {
+      const num =
+        value.invoiceNumber ??
+        value.invoiceNo ??
+        value.number ??
+        value.ref ??
+        value.reference;
+      if (num != null) {
+        const trimmed = String(num).trim();
+        if (trimmed) raw.push(trimmed);
+      }
+    }
+  };
+
+  if (Array.isArray(demandLetter.referenceInvoices)) {
+    demandLetter.referenceInvoices.forEach(pushValue);
+  }
+  if (Array.isArray(demandLetter.invoices)) {
+    demandLetter.invoices.forEach(pushValue);
+  }
+  if (demandLetter.previousInvoiceRef) {
+    pushValue(demandLetter.previousInvoiceRef);
+  }
+  if (demandLetter.invoice) {
+    pushValue(demandLetter.invoice);
+  }
+
+  // De-duplicate while preserving order
+  const seen = new Set();
+  const unique = [];
+  for (const value of raw) {
+    if (!seen.has(value)) {
+      seen.add(value);
+      unique.push(value);
+    }
+  }
+  return unique;
+};
+
+/**
+ * Formal, landlord-voice demand letter styled to match the approved sample PDF:
+ * serif typography, navy color scheme, centered letterhead with double rule,
+ * right-aligned date on the reference row, payment details table with a
+ * light-blue label column, signature rule and a bordered IMPORTANT callout.
+ * IMPORTANT: The status (e.g., DRAFT, GENERATED) is intentionally excluded
+ * from this template — no status heading, badge, label or value is rendered.
  */
 export function buildDemandLetterHtml(demandLetter) {
   if (!demandLetter) {
@@ -55,303 +108,347 @@ export function buildDemandLetterHtml(demandLetter) {
     ? tenant.paymentPolicy.charAt(0) + tenant.paymentPolicy.slice(1).toLowerCase()
     : "agreed";
 
-  const deadlineDays = demandLetter.paymentDeadlineDays ?? DEFAULT_PAYMENT_DEADLINE_DAYS;
-  const statusColor = statusColors[demandLetter.status] || "#6b7280";
+  const deadlineDays = parseDeadlineDays(demandLetter.demandPeriod);
+  const displayDeadline = demandLetter.demandPeriod || `${deadlineDays} days`;
+
+  // Format values for the letter
+  const outstandingAmountStr = currency(demandLetter.outstandingAmount);
+  const rentAmountStr = currency(tenant.rent);
+  const dueDateStr = formatDate(demandLetter.dueDate);
+  const issueDateStr = formatDate(demandLetter.issueDate);
+  const rentalPeriodStr = demandLetter.rentalPeriod || "the agreed period";
+
+  // Reference invoices — display ALL applicable, de-duplicated invoice numbers
+  // near the top on the "Our Ref" line. Never repeated elsewhere in the letter
+  // and never diverted into the notes section.
+  const referenceInvoices = collectReferenceInvoices(demandLetter);
+  const referenceInvoicesLine = referenceInvoices.length
+    ? referenceInvoices.join(", ")
+    : "-";
+
+  const landlordName = (landlord.name ?? "-").toString();
+  const propertyLine = property
+    ? `${property.name ?? ""}${
+        unit?.unitNo ? ` · ${unit.unitNo}` : ""
+      }`.trim()
+    : "";
+  const propertyAddress = property?.address ?? "";
+  const contactLine =
+    landlord.phone || landlord.email
+      ? `Tel: ${landlord.phone ?? "-"} · ${landlord.email ?? "-"}`
+      : "";
+
+  const tenantAddressLines = [
+    tenant.POBox ? `${tenant.POBox}` : "",
+    unit?.unitNo ? `Unit ${unit.unitNo}` : "",
+    tenant.contact ? `Tel: ${tenant.contact}` : "",
+  ].filter(Boolean);
 
   return `
 <!DOCTYPE html>
 <html>
 <head>
-<meta charset="UTF-8">
-<style>
-* { box-sizing: border-box; }
+  <meta charset="UTF-8">
+  <style>
+    @page {
+      size: A4;
+      margin: 40px;
+    }
+    body {
+      font-family: 'Times New Roman', 'Liberation Serif', Georgia, serif;
+      color: #1f2933;
+      line-height: 1.55;
+      font-size: 13px;
+      margin: 0;
+      padding: 0;
+    }
 
-body {
-  font-family: Georgia, 'Times New Roman', serif;
-  font-size: 12.5px;
-  color: #1a1a1a;
-  line-height: 1.65;
-  margin: 0;
-  padding-bottom: 30px;
-}
+    /* ---------- Letterhead ---------- */
+    .letterhead {
+      text-align: center;
+      margin-bottom: 0;
+      padding-bottom: 12px;
+      border-bottom: 3px double #1f3a5f;
+    }
+    .letterhead .landlord-name {
+      text-transform: uppercase;
+      font-weight: bold;
+      font-size: 24px;
+      letter-spacing: 0.5px;
+      color: #1f3a5f;
+      margin-bottom: 8px;
+    }
+    .letterhead .property-line {
+      font-style: italic;
+      font-size: 13px;
+      color: #2c4a6e;
+      margin-bottom: 6px;
+    }
+    .letterhead .property-address {
+      font-size: 13px;
+      color: #2c4a6e;
+      margin-bottom: 6px;
+    }
+    .letterhead .contact-line {
+      font-size: 12px;
+      color: #4a5a6a;
+    }
 
-.masthead {
-  text-align: center;
-  padding-bottom: 18px;
-  border-bottom: 3px double #004f79;
-  margin-bottom: 26px;
-}
+    /* ---------- Reference row ---------- */
+    .ref-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-top: 18px;
+      font-size: 13px;
+      color: #1f2933;
+    }
+    .ref-left .ref-item {
+      display: block;
+      margin-bottom: 4px;
+    }
+    .ref-right {
+      text-align: right;
+      white-space: nowrap;
+      padding-left: 20px;
+    }
 
-.masthead .landlord-name {
-  font-size: 22px;
-  font-weight: bold;
-  letter-spacing: 0.5px;
-  color: #004f79;
-  margin: 0 0 4px 0;
-  text-transform: uppercase;
-}
+    /* ---------- Addressee ---------- */
+    .to-section {
+      margin-top: 24px;
+      margin-bottom: 20px;
+      font-size: 13px;
+      line-height: 1.7;
+    }
+    .to-section .to-label {
+      font-weight: bold;
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 1px;
+      color: #1f3a5f;
+      margin-bottom: 6px;
+    }
+    .to-section .tenant-name {
+      font-weight: bold;
+      font-size: 14px;
+    }
 
-.masthead .property-line {
-  font-size: 11.5px;
-  color: #555;
-  font-style: italic;
-  margin: 0 0 6px 0;
-}
+    .salutation {
+      margin: 0 0 16px 0;
+      font-size: 13px;
+    }
 
-.masthead .landlord-address {
-  font-size: 11px;
-  color: #444;
-  margin: 0 0 4px 0;
-}
+    /* ---------- Subject ---------- */
+    .subject {
+      font-weight: bold;
+      font-size: 14px;
+      margin: 20px 0;
+      text-decoration: underline;
+      text-align: center;
+      line-height: 1.4;
+      color: #1f3a5f;
+    }
 
-.masthead .contact-line {
-  font-size: 10.5px;
-  color: #666;
-  margin: 0;
-}
+    /* ---------- Body ---------- */
+    .body-text {
+      margin: 0 0 16px 0;
+      text-align: justify;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+    ul {
+      margin: 4px 0 16px 24px;
+      padding: 0;
+      list-style: disc;
+    }
+    li {
+      margin-bottom: 10px;
+      font-size: 13px;
+      line-height: 1.55;
+    }
 
-.ref-date-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  color: #444;
-  margin-bottom: 22px;
-}
+    /* ---------- Notes (dedicated notes block, italic with left bar) ---------- */
+    .notes-block {
+      margin: 18px 0;
+      padding: 4px 0 4px 12px;
+      border-left: 3px solid #c9d4e0;
+      font-style: italic;
+      font-size: 12px;
+      color: #4a5a6a;
+    }
 
-.ref-date-row .refs p { margin: 2px 0; }
+    /* ---------- Payment details ---------- */
+    .payment-details-title {
+      font-weight: bold;
+      text-transform: uppercase;
+      letter-spacing: 1.5px;
+      font-size: 12px;
+      color: #1f3a5f;
+      margin: 24px 0 10px 0;
+    }
+    .details-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 0 0 22px 0;
+      font-size: 13px;
+    }
+    .details-table td {
+      padding: 12px 14px;
+      border: 1px solid #c9d4e0;
+      vertical-align: middle;
+    }
+    .details-table td.label-cell {
+      font-weight: normal;
+      width: 42%;
+      background-color: #eef2f8;
+      color: #1f3a5f;
+    }
+    .details-table td.value-cell {
+      background-color: #ffffff;
+      font-weight: bold;
+      text-align: right;
+      color: #1f3a5f;
+    }
 
-.tenant-block { margin-bottom: 26px; }
-.tenant-block .to-label {
-  font-size: 10px;
-  letter-spacing: 1.5px;
-  color: #004f79;
-  text-transform: uppercase;
-  margin-bottom: 5px;
-  font-weight: bold;
-}
-.tenant-block p { margin: 2px 0; }
-.tenant-block .name { font-weight: bold; font-size: 13px; }
+    /* ---------- Closing ---------- */
+    .closing {
+      margin-top: 22px;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .signature-block {
+      margin-top: 48px;
+      width: 220px;
+    }
+    .signature-block .signature-rule {
+      border-top: 1px solid #1f2933;
+      margin-bottom: 6px;
+    }
+    .signature-block .signature-name {
+      font-weight: bold;
+      font-size: 14px;
+      color: #1f2933;
+    }
+    .signature-block .signature-title {
+      font-style: italic;
+      font-size: 13px;
+      color: #4a5a6a;
+    }
 
-.status-pill {
-  display: inline-block;
-  padding: 2px 9px;
-  border-radius: 10px;
-  color: #fff;
-  font-weight: bold;
-  font-size: 9.5px;
-  font-family: Arial, Helvetica, sans-serif;
-  margin-left: 10px;
-}
-
-.subject-line {
-  text-align: center;
-  font-weight: bold;
-  text-decoration: underline;
-  text-decoration-color: #004f79;
-  text-transform: uppercase;
-  font-size: 13.5px;
-  letter-spacing: 0.3px;
-  line-height: 1.5;
-  color: #004f79;
-  margin: 0 auto 30px auto;
-  max-width: 90%;
-}
-
-.body-text p {
-  text-align: justify;
-  margin: 0 0 17px 0;
-}
-
-.consequences {
-  margin: 0 0 20px 26px;
-  padding: 0;
-}
-
-.consequences li {
-  margin-bottom: 9px;
-}
-
-.notes-line {
-  font-size: 11.5px;
-  color: #555;
-  font-style: italic;
-  margin-bottom: 22px;
-  padding-left: 12px;
-  border-left: 2px solid #ccc;
-}
-
-.payment-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-bottom: 30px;
-}
-
-.payment-table caption {
-  text-align: left;
-  font-size: 10.5px;
-  font-weight: bold;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  color: #004f79;
-  padding-bottom: 8px;
-}
-
-.payment-table td {
-  border: 1px solid #cddce6;
-  padding: 9px 14px;
-  font-size: 12px;
-}
-
-.payment-table td:first-child {
-  color: #555;
-  width: 45%;
-  background: #f4f8fb;
-}
-
-.payment-table td:last-child {
-  font-weight: bold;
-  text-align: right;
-}
-
-.sign-off { margin-bottom: 12px; }
-
-.signature-space { height: 50px; }
-
-.signature-block p { margin: 1px 0; }
-.signature-block .signature-line {
-  border-top: 1px solid #333;
-  width: 220px;
-  margin-bottom: 6px;
-}
-.signature-block .name { font-weight: bold; }
-.signature-block .title { color: #555; font-size: 11.5px; font-style: italic; }
-
-.important-notice {
-  border: 1px solid #cddce6;
-  border-left: 3px solid #004f79;
-  padding: 12px 18px;
-  font-size: 11px;
-  color: #333;
-  margin: 28px 0 20px 0;
-}
-
-.important-notice strong { text-transform: uppercase; letter-spacing: 0.5px; color: #004f79; }
-</style>
+    /* ---------- IMPORTANT callout ---------- */
+    .footer-note {
+      margin-top: 30px;
+      font-size: 12px;
+      color: #1f2933;
+      background-color: #f7fafc;
+      border: 1px solid #c9d4e0;
+      border-left: 4px solid #1f3a5f;
+      padding: 12px 16px;
+    }
+    .footer-note .footer-label {
+      font-weight: bold;
+      text-transform: uppercase;
+      color: #1f3a5f;
+    }
+  </style>
 </head>
 <body>
-
-<div class="masthead">
-  <p class="landlord-name">${landlord.name ?? "-"}</p>
-  ${property.name ? `<p class="property-line">${property.name}${unit?.unitNo ? ` &middot; Unit ${unit.unitNo}` : ""}</p>` : ""}
-  ${landlord.address ? `<p class="landlord-address">${landlord.address}</p>` : ""}
-  ${landlord.phone || landlord.email ? `<p class="contact-line">${[landlord.phone ? `Tel: ${landlord.phone}` : null, landlord.email].filter(Boolean).join("  &middot;  ")}</p>` : ""}
-</div>
-
-<div class="ref-date-row">
-  <div class="refs">
-    <p>Letter No: ${demandLetter.letterNumber ?? "-"}</p>
-    ${invoice?.invoiceNumber ? `<p>Our Ref: ${invoice.invoiceNumber}</p>` : ""}
+  <div class="letterhead">
+    <div class="landlord-name">${landlordName}</div>
+    ${propertyLine ? `<div class="property-line">${propertyLine}</div>` : ""}
+    ${propertyAddress ? `<div class="property-address">${propertyAddress}</div>` : ""}
+    ${contactLine ? `<div class="contact-line">${contactLine}</div>` : ""}
   </div>
-  <div class="date">
-    ${formatDate(demandLetter.issueDate)}
-    ${demandLetter.status ? `<span class="status-pill" style="background:${statusColor}">${demandLetter.status}</span>` : ""}
+
+  <div class="ref-row">
+    <div class="ref-left">
+      <span class="ref-item">Letter No: ${demandLetter.letterNumber ?? "-"}</span>
+      <span class="ref-item">Our Ref: ${referenceInvoicesLine}</span>
+    </div>
+    <div class="ref-right">${issueDateStr}</div>
   </div>
-</div>
 
-<div class="tenant-block">
-  <div class="to-label">To</div>
-  <p class="name">${tenant.fullName ?? "-"}</p>
-  ${property.address ? `<p>${property.address}${unit?.unitNo ? `, Unit ${unit.unitNo}` : ""}</p>` : ""}
-  ${tenant.POBox ? `<p>${tenant.POBox}</p>` : ""}
-  ${tenant.contact ? `<p>Tel: ${tenant.contact}</p>` : ""}
-</div>
+  <div class="to-section">
+    <div class="to-label">TO</div>
+    <div class="tenant-name">${tenant.fullName ?? "-"}</div>
+    ${tenantAddressLines.map((line) => `<div>${line}</div>`).join("")}
+  </div>
 
-<p>Dear Sir/Madam,</p>
+  <p class="salutation">Dear Sir/Madam,</p>
 
-<p class="subject-line">
-  Re: Demand for Outstanding Rent Balance of ${currency(demandLetter.outstandingAmount)}
-  ${demandLetter.rentalPeriod ? `for ${demandLetter.rentalPeriod}` : ""}
-</p>
+  <div class="subject">
+    RE: DEMAND FOR OUTSTANDING RENT BALANCE OF ${outstandingAmountStr} FOR ${rentalPeriodStr.toUpperCase()}
+  </div>
 
-<div class="body-text">
-  <p>
-    The Landlord, ${landlord.name ?? "-"}, the lawful landlord and owner of the premises you
-    currently occupy${property?.name ? ` at ${property.name}` : ""}${unit?.unitNo ? ` (Unit ${unit.unitNo})` : ""},
-    writes to formally demand payment of the outstanding rent balance of
-    ${currency(demandLetter.outstandingAmount)}
-    ${demandLetter.rentalPeriod ? `for the rental period (${demandLetter.rentalPeriod})` : ""},
-    pursuant to the tenancy agreement executed between us.
+  <p class="body-text">
+    The Landlord, ${landlordName}, the lawful landlord and owner of the premises you currently occupy at ${property?.name ?? "the property"}${unit?.unitNo ? ` (${unit.unitNo})` : ""}, writes to formally demand payment of the outstanding rent balance of ${outstandingAmountStr} for the rental period (${rentalPeriodStr}), pursuant to the tenancy agreement executed between us.
   </p>
 
-  <p>
-    As per the terms of the said agreement, you are required to pay rent equivalent to
-    ${currency(tenant.rent)} every ${paymentFrequency}, payable in advance on or before the
-    due date of each payment period.
+  <p class="body-text">
+    As per the terms of the said agreement, you are required to pay rent equivalent to ${rentAmountStr} every ${paymentFrequency}, payable in advance on or before the due date of each payment period.
   </p>
 
-  <p>
-    However, our records indicate that you have failed to remit the full rent payment
-    ${demandLetter.rentalPeriod ? `for ${demandLetter.rentalPeriod}` : ""}, which was due on
-    ${formatDate(demandLetter.dueDate)}. This has resulted in an outstanding balance of
-    ${currency(demandLetter.outstandingAmount)}, which remains unpaid to date.
+  <p class="body-text">
+    However, our records indicate that you have failed to remit the full rent payment for ${rentalPeriodStr}, which was due on ${dueDateStr}. This has resulted in an outstanding balance of ${outstandingAmountStr}, which remains unpaid to date.
   </p>
 
-  <p>
-    We hereby demand that you settle the aforementioned outstanding balance in full within
-    ${demandLetter.demandPeriod ?? `${deadlineDays} days`} from the date of this letter.
-    Failure to comply with this demand shall leave the Landlord with no option but to take
-    further legal action to recover the arrears, which may include but is not limited to:
+  <p class="body-text">
+    We hereby demand that you settle the aforementioned outstanding balance in full within ${displayDeadline} from the date of this letter. Failure to comply with this demand shall leave the Landlord with no option but to take further legal action to recover the arrears, which may include but is not limited to:
   </p>
-
-  <ul class="consequences">
+  <ul>
     <li>Initiating eviction proceedings in accordance with the law;</li>
     <li>Filing a civil suit for recovery of the outstanding amount plus interest and legal costs;</li>
     <li>Reporting the matter to relevant authorities including credit reference bureaus.</li>
   </ul>
 
-  <p>
-    Kindly note that the Landlord reserves the right to charge interest on the outstanding
-    balance at the prevailing market rate and to recover all legal costs incurred in pursuing
-    this matter. If payment has already been made, please disregard this notice and contact us
-    with proof of payment.
+  <p class="body-text">
+    Kindly note that the Landlord reserves the right to charge interest on the outstanding balance at the prevailing market rate and to recover all legal costs incurred in pursuing this matter. If payment has already been made, please disregard this notice and contact us with proof of payment.
   </p>
-</div>
 
-${demandLetter.notes ? `
-<div class="notes-line">${demandLetter.notes}</div>
-` : ""}
+  ${demandLetter.notes ? `<div class="notes-block">${demandLetter.notes}</div>` : ""}
 
-<table class="payment-table">
-  <caption>Payment Details</caption>
-  <tr><td>Outstanding Amount</td><td>${currency(demandLetter.outstandingAmount)}</td></tr>
-  <tr><td>Rental Period</td><td>${demandLetter.rentalPeriod ?? "-"}</td></tr>
-  <tr><td>Due Date</td><td>${formatDate(demandLetter.dueDate)}</td></tr>
-  ${demandLetter.partialPayment > 0 ? `
-  <tr><td>Partial Payment Received${demandLetter.partialPaymentDate ? ` (${formatDate(demandLetter.partialPaymentDate)})` : ""}</td><td>${currency(demandLetter.partialPayment)}</td></tr>
-  ` : ""}
-  <tr><td>Payment Deadline</td><td>${demandLetter.demandPeriod ?? `${deadlineDays} days`} from date of this letter</td></tr>
-</table>
+  <div class="payment-details-title">
+    PAYMENT DETAILS
+  </div>
+  <table class="details-table">
+    <tr>
+      <td class="label-cell">Outstanding Amount</td>
+      <td class="value-cell">${outstandingAmountStr}</td>
+    </tr>
+    <tr>
+      <td class="label-cell">Rental Period</td>
+      <td class="value-cell">${rentalPeriodStr}</td>
+    </tr>
+    <tr>
+      <td class="label-cell">Due Date</td>
+      <td class="value-cell">${dueDateStr}</td>
+    </tr>
+    <tr>
+      <td class="label-cell">Payment Deadline</td>
+      <td class="value-cell">${displayDeadline} from date of this letter</td>
+    </tr>
+  </table>
 
-<p>We trust that you will treat this matter with the urgency it deserves.</p>
+  <p class="body-text">
+    We trust that you will treat this matter with the urgency it deserves.
+  </p>
 
-<p class="sign-off">Yours faithfully,</p>
+  <div class="closing">
+    Yours faithfully,
+  </div>
 
-<div class="signature-space"></div>
+  <div class="signature-block">
+    <div class="signature-rule"></div>
+    <div class="signature-name">${landlordName}</div>
+    <div class="signature-title">Landlord</div>
+  </div>
 
-<div class="signature-block">
-  <div class="signature-line"></div>
-  <p class="name">${landlord.name ?? "-"}</p>
-  <p class="title">Landlord</p>
-</div>
-
-<div class="important-notice">
-  <strong>Important:</strong> This is a formal demand for payment. Failure to respond may
-  result in legal action without further notice.
-</div>
-
+  <div class="footer-note">
+    <span class="footer-label">IMPORTANT:</span> This is a formal demand for payment. Failure to respond may result in legal action without further notice.
+  </div>
 </body>
 </html>
-`;
+  `;
 }
 
 /**
@@ -362,10 +459,8 @@ ${demandLetter.notes ? `
  */
 export function buildDemandLetterFooterTemplate(demandLetter) {
   return `
-<div style="font-size:9px; color:#999; width:100%; text-align:center; padding:0 45px; font-family:Georgia,'Times New Roman',serif; border-top:1px solid #cddce6; padding-top:6px; letter-spacing:0.3px;">
-  Letter Number: ${demandLetter?.letterNumber ?? "-"} &middot;
-  Generated on: ${formatDate(demandLetter?.generatedAt ?? demandLetter?.issueDate)}
-  &middot; Page <span class="pageNumber"></span> of <span class="totalPages"></span>
-</div>
-`;
+    <div style="font-family: 'Times New Roman', 'Liberation Serif', Georgia, serif; font-size: 10px; color: #4a5a6a; text-align: center; width: 100%; padding-top: 5px; margin-top: 10px;">
+      Letter Number: ${demandLetter?.letterNumber ?? "-"} · Generated on: ${formatDate(demandLetter?.generatedAt ?? demandLetter?.issueDate)} · Page <span class="pageNumber"></span> of <span class="totalPages"></span>
+    </div>
+  `;
 }
