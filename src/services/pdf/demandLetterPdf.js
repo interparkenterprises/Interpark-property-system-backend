@@ -377,11 +377,11 @@ export function buildDemandLetterHtml(demandLetter) {
   <p class="salutation">Dear Sir/Madam,</p>
 
   <div class="subject">
-    RE: DEMAND FOR OUTSTANDING  BALANCE  ${outstandingAmountStr} AS OF ${rentalPeriodStr.toUpperCase()}
+    RE: DEMAND FOR OUTSTANDING  BALANCE OF ${outstandingAmountStr} AS OF ${rentalPeriodStr.toUpperCase()}
   </div>
 
   <p class="body-text">
-    The Landlord, ${landlordName}, the lawful landlord and owner of the premises you currently occupy at ${property?.name ?? "the property"}${unit?.unitNo ? ` (${unit.unitNo})` : ""}, writes to formally demand payment of the outstanding  balance of ${outstandingAmountStr} for the  period (${rentalPeriodStr}), pursuant to the tenancy agreement executed between us.
+    The Landlord, ${landlordName}, the lawful landlord and owner of the premises you currently occupy at ${property?.name ?? "the property"}${unit?.unitNo ? ` (${unit.unitNo})` : ""}, writes to formally demand payment of the outstanding  balance of ${outstandingAmountStr} as of the period (${rentalPeriodStr}), pursuant to the tenancy agreement executed between us.
   </p>
 
   <p class="body-text">
@@ -389,7 +389,7 @@ export function buildDemandLetterHtml(demandLetter) {
   </p>
 
   <p class="body-text">
-    However, our records indicate that you have failed to remit the full  payment for ${rentalPeriodStr}, which was due on ${dueDateStr}. This has resulted in an outstanding balance of ${outstandingAmountStr}, which remains unpaid to date.
+    However, our records indicate that you have failed to remit the full  payment as of ${rentalPeriodStr}, which was due on ${dueDateStr}. This has resulted in an outstanding balance of ${outstandingAmountStr}, which remains unpaid to date.
   </p>
 
   <p class="body-text">
@@ -416,7 +416,7 @@ export function buildDemandLetterHtml(demandLetter) {
       <td class="value-cell">${outstandingAmountStr}</td>
     </tr>
     <tr>
-      <td class="label-cell">Full balance as of</td>
+      <td class="label-cell"> Period</td>
       <td class="value-cell">${rentalPeriodStr}</td>
     </tr>
     <tr>
